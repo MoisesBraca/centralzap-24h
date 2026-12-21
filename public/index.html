@@ -1,0 +1,1111 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CentralZap 24h — Multi-WhatsApp</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='16' fill='%2325D366'/%3E%3Cpath fill='%23fff' d='M16.01 7.2c-4.85 0-8.8 3.94-8.8 8.79 0 1.55.41 3.07 1.18 4.4L7.1 25l4.74-1.24a8.76 8.76 0 0 0 4.17 1.06h.01c4.85 0 8.8-3.95 8.8-8.8 0-2.35-.92-4.56-2.58-6.22A8.74 8.74 0 0 0 16.01 7.2zm5.16 12.48c-.22.61-1.27 1.17-1.76 1.24-.45.07-1.02.1-1.65-.1-.38-.12-.87-.28-1.5-.55-2.64-1.14-4.36-3.81-4.49-3.99-.13-.18-1.07-1.43-1.07-2.72s.68-1.93.92-2.19c.24-.26.53-.33.7-.33.18 0 .35 0 .51.01.16.01.38-.06.6.46.22.53.75 1.83.81 1.96.07.13.11.29.02.46-.09.18-.13.29-.26.44-.13.15-.28.34-.4.46-.13.13-.27.28-.12.54.15.26.68 1.12 1.46 1.81 1.01.9 1.85 1.18 2.11 1.31.26.13.42.11.57-.07.15-.18.66-.77.83-1.03.18-.26.35-.22.59-.13.24.09 1.54.73 1.8.86.26.13.44.2.5.31.07.11.07.64-.15 1.25z'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- LOGIN / PRIMEIRO ACESSO -->
+  <div id="loginView" class="login-shell hidden">
+    <div class="login-stage">
+      <!-- ESQUERDA: CARD FLUTUANTE DE LOGIN -->
+      <div class="login-card">
+        <div class="login-heading-wrap">
+          <h2 id="loginHeading" class="login-heading">Faça seu login</h2>
+        </div>
+
+        <form id="loginForm" class="login-form" autocomplete="on">
+          <div id="setupNameWrap" class="login-field-wrap hidden">
+            <div class="login-input-box">
+              <span class="login-input-ico" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+              </span>
+              <span class="login-input-sep" aria-hidden="true"></span>
+              <input id="setupName" type="text" placeholder="Seu nome (Supervisor)" autocomplete="name" aria-label="Seu nome" />
+            </div>
+          </div>
+
+          <div class="login-field-wrap">
+            <div class="login-input-box">
+              <span class="login-input-ico" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+              </span>
+              <span class="login-input-sep" aria-hidden="true"></span>
+              <input id="loginEmail" type="text" placeholder="Digite seu usuário (ex.: supervisor)" autocomplete="username" autocapitalize="off" spellcheck="false" aria-label="Usuário" required />
+            </div>
+          </div>
+
+          <div class="login-field-wrap">
+            <div class="login-input-box">
+              <span class="login-input-ico" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+              </span>
+              <span class="login-input-sep" aria-hidden="true"></span>
+              <input id="loginPassword" type="password" placeholder="Digite sua senha" autocomplete="current-password" aria-label="Senha" required />
+              <button type="button" class="login-eye-btn" data-toggle-pass="loginPassword" title="Mostrar ou ocultar senha" aria-label="Mostrar ou ocultar senha">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div id="setupConfirmWrap" class="login-field-wrap hidden">
+            <div class="login-input-box">
+              <span class="login-input-ico" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              </span>
+              <span class="login-input-sep" aria-hidden="true"></span>
+              <input id="setupConfirm" type="password" placeholder="Confirme a senha (mín. 8 caracteres)" autocomplete="new-password" aria-label="Confirmar senha" />
+              <button type="button" class="login-eye-btn" data-toggle-pass="setupConfirm" title="Mostrar ou ocultar confirmação" aria-label="Mostrar ou ocultar confirmação">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div id="loginMetaRow" class="login-meta-row">
+            <label class="login-remember">
+              <input id="loginRemember" type="checkbox" />
+              <span>Lembrar usuário</span>
+            </label>
+            <button id="btnForgotPass" type="button" class="login-forgot">Esqueceu a senha?</button>
+          </div>
+
+          <div id="loginHintBox" class="login-hint-box hidden">
+            Solicite ao <strong>Supervisor</strong> a redefinição da sua senha em <em>Minha Conta → Editar Privilégios</em>.
+          </div>
+
+          <div id="loginError" class="login-error hidden"></div>
+
+          <div class="login-btn-wrap">
+            <button id="btnLogin" type="submit" class="btn primary login-submit-btn">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
+              <span id="btnLoginLabel">ENTRAR</span>
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <!-- DIREITA: PAINEL ONDULADO NAS CORES DO CENTRALZAP 24H -->
+      <div class="login-hero-panel" aria-hidden="false">
+        <svg class="login-hero-waves" viewBox="0 0 460 520" preserveAspectRatio="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="czWaveBg" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#064e3b"/>
+              <stop offset="52%" stop-color="#075e54"/>
+              <stop offset="100%" stop-color="#042921"/>
+            </linearGradient>
+            <linearGradient id="czWaveTop" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#25d366" stop-opacity="0.72"/>
+              <stop offset="100%" stop-color="#00a884" stop-opacity="0.22"/>
+            </linearGradient>
+            <linearGradient id="czWaveMid" x1="0%" y1="100%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#00a884" stop-opacity="0.58"/>
+              <stop offset="100%" stop-color="#10b981" stop-opacity="0.16"/>
+            </linearGradient>
+            <linearGradient id="czWaveBot" x1="15%" y1="0%" x2="85%" y2="100%">
+              <stop offset="0%" stop-color="#25d366" stop-opacity="0.65"/>
+              <stop offset="100%" stop-color="#065f46" stop-opacity="0.88"/>
+            </linearGradient>
+            <filter id="czWaveShadow" x="-15%" y="-15%" width="130%" height="130%">
+              <feDropShadow dx="0" dy="8" stdDeviation="14" flood-color="#021510" flood-opacity="0.48"/>
+            </filter>
+          </defs>
+          <rect width="460" height="520" fill="url(#czWaveBg)"/>
+          <path d="M115,-20 C190,48 160,155 245,205 C325,252 405,195 430,85 L460,0 L460,-20 Z" fill="url(#czWaveTop)" filter="url(#czWaveShadow)"/>
+          <circle cx="10" cy="245" r="78" fill="#25d366" opacity="0.22" filter="url(#czWaveShadow)"/>
+          <path d="M460,210 C405,245 385,330 420,395 C438,428 455,445 460,460 Z" fill="#25d366" opacity="0.28" filter="url(#czWaveShadow)"/>
+          <path d="M-20,520 L-20,415 C55,335 160,315 245,365 C330,415 395,385 480,350 L480,520 Z" fill="url(#czWaveMid)" filter="url(#czWaveShadow)"/>
+          <path d="M40,520 C120,435 235,418 335,455 C395,478 440,465 480,438 L480,520 Z" fill="url(#czWaveBot)" filter="url(#czWaveShadow)"/>
+        </svg>
+
+        <div class="login-hero-content">
+          <div class="login-hero-logo" aria-hidden="true">
+            <svg viewBox="0 0 32 32" width="30" height="30"><path fill="#ffffff" d="M16.01 4.8c-6.17 0-11.2 5.02-11.2 11.19 0 1.97.52 3.9 1.5 5.6L4.7 27.4l6.02-1.58a11.14 11.14 0 0 0 5.29 1.35h.01c6.17 0 11.19-5.02 11.19-11.2 0-2.99-1.16-5.8-3.28-7.91A11.11 11.11 0 0 0 16.01 4.8zm6.56 15.88c-.28.78-1.62 1.49-2.24 1.58-.57.09-1.3.12-2.1-.13-.49-.16-1.11-.36-1.91-.71-3.36-1.45-5.55-4.85-5.72-5.08-.17-.22-1.36-1.81-1.36-3.46s.86-2.46 1.17-2.79c.31-.33.67-.42.89-.42.22 0 .45 0 .64.01.21.01.49-.08.76.59.28.67.95 2.33 1.03 2.5.08.17.14.36.03.59-.11.22-.17.36-.34.56-.17.2-.35.44-.5.59-.17.17-.34.35-.15.69.2.34.86 1.42 1.86 2.31 1.28 1.14 2.36 1.5 2.69 1.67.34.17.53.14.73-.08.2-.22.84-.98 1.06-1.31.22-.34.45-.28.75-.17.31.11 1.95.92 2.29 1.09.34.17.56.25.64.39.08.14.08.81-.2 1.59z"/></svg>
+          </div>
+          <h1 class="login-hero-title">BEM-VINDO!</h1>
+          <p id="loginSubtitle" class="login-hero-sub">Informe seus dados para iniciar o atendimento na CentralZap 24h.</p>
+          <div class="login-hero-pill">CENTRALZAP 24H</div>
+          <div id="loginFoot" class="login-foot">Acesso protegido por autenticação local.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="appView" class="app-shell hidden">
+    <!-- MODERN LEFT RAIL -->
+    <aside class="nav-rail">
+      <div class="rail-brand" title="CentralZap 24h">
+        <svg viewBox="0 0 32 32" width="24" height="24" aria-hidden="true">
+          <path fill="#ffffff" d="M16.01 4.8c-6.17 0-11.2 5.02-11.2 11.19 0 1.97.52 3.9 1.5 5.6L4.7 27.4l6.02-1.58a11.14 11.14 0 0 0 5.29 1.35h.01c6.17 0 11.19-5.02 11.19-11.2 0-2.99-1.16-5.8-3.28-7.91A11.11 11.11 0 0 0 16.01 4.8zm6.56 15.88c-.28.78-1.62 1.49-2.24 1.58-.57.09-1.3.12-2.1-.13-.49-.16-1.11-.36-1.91-.71-3.36-1.45-5.55-4.85-5.72-5.08-.17-.22-1.36-1.81-1.36-3.46s.86-2.46 1.17-2.79c.31-.33.67-.42.89-.42.22 0 .45 0 .64.01.21.01.49-.08.76.59.28.67.95 2.33 1.03 2.5.08.17.14.36.03.59-.11.22-.17.36-.34.56-.17.2-.35.44-.5.59-.17.17-.34.35-.15.69.2.34.86 1.42 1.86 2.31 1.28 1.14 2.36 1.5 2.69 1.67.34.17.53.14.73-.08.2-.22.84-.98 1.06-1.31.22-.34.45-.28.75-.17.31.11 1.95.92 2.29 1.09.34.17.56.25.64.39.08.14.08.81-.2 1.59z"/>
+        </svg>
+      </div>
+
+      <nav class="rail-menu">
+        <button class="rail-btn active" data-view="inbox" title="Conversas (Multi-WhatsApp)" style="--item-color:#25d366;--item-bg:rgba(37,211,102,0.15);--item-bd:rgba(37,211,102,0.32)">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+            <defs><linearGradient id="gChat" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#34f57b"/><stop offset="100%" stop-color="#00a884"/></linearGradient></defs>
+            <path fill="url(#gChat)" d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>
+            <circle cx="9.5" cy="11.5" r="1.15" fill="#071912"/><circle cx="12.5" cy="11.5" r="1.15" fill="#071912"/><circle cx="15.5" cy="11.5" r="1.15" fill="#071912"/>
+          </svg>
+          <span>Conversas</span>
+          <em id="navUnreadBadge" class="rail-badge hidden">0</em>
+        </button>
+
+        <button class="rail-btn" data-view="phones" data-perm="can_manage_sessions" title="Contas WhatsApp Conectadas" style="--item-color:#38bdf8;--item-bg:rgba(56,189,248,0.15);--item-bd:rgba(56,189,248,0.32)">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+            <defs><linearGradient id="gPhone" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#7dd3fc"/><stop offset="100%" stop-color="#0284c7"/></linearGradient></defs>
+            <rect x="5" y="2" width="14" height="20" rx="3" fill="url(#gPhone)"/>
+            <rect x="7.5" y="5" width="9" height="11" rx="1" fill="#0b1924" opacity="0.55"/>
+            <circle cx="12" cy="18.8" r="1.1" fill="#0b1924"/>
+          </svg>
+          <span>Contas</span>
+        </button>
+
+        <button class="rail-btn" data-view="auto" title="Respostas Rápidas" style="--item-color:#fbbf24;--item-bg:rgba(251,191,36,0.15);--item-bd:rgba(251,191,36,0.32)">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+            <defs><linearGradient id="gZap" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#fde047"/><stop offset="100%" stop-color="#f97316"/></linearGradient></defs>
+            <polygon fill="url(#gZap)" points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+          </svg>
+          <span>Respostas</span>
+        </button>
+
+        <button class="rail-btn" data-view="dashboard" data-perm="can_view_dashboard" title="Painel em Tempo Real" style="--item-color:#c084fc;--item-bg:rgba(192,132,252,0.15);--item-bd:rgba(192,132,252,0.32)">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+            <defs><linearGradient id="gDash" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#e879f9"/><stop offset="100%" stop-color="#6366f1"/></linearGradient></defs>
+            <rect x="3" y="3" width="7.5" height="9" rx="2" fill="url(#gDash)"/>
+            <rect x="13.5" y="3" width="7.5" height="5.5" rx="2" fill="url(#gDash)" opacity="0.72"/>
+            <rect x="13.5" y="11.5" width="7.5" height="9.5" rx="2" fill="url(#gDash)"/>
+            <rect x="3" y="15" width="7.5" height="6" rx="2" fill="url(#gDash)" opacity="0.72"/>
+          </svg>
+          <span>Painel</span>
+        </button>
+
+        <button class="rail-btn" data-view="audit" data-perm="can_view_audit" title="Auditoria de Mensagens Apagadas e Operadores" style="--item-color:#fb7185;--item-bg:rgba(244,63,94,0.16);--item-bd:rgba(244,63,94,0.36)">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+            <defs><linearGradient id="gAudit" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#fda4af"/><stop offset="100%" stop-color="#e11d48"/></linearGradient></defs>
+            <path fill="url(#gAudit)" d="M12 2.2 4.5 5.3v6.1c0 5.1 3.2 9.7 7.5 11.4 4.3-1.7 7.5-6.3 7.5-11.4V5.3L12 2.2z"/>
+            <circle cx="12" cy="11.3" r="2.7" fill="#1b0a10" opacity="0.65"/>
+            <path d="M10.7 11.3l.9.9 1.9-2" fill="none" stroke="#ffe4e6" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span>Auditoria</span>
+          <em id="navAuditBadge" class="rail-badge audit hidden">0</em>
+        </button>
+      </nav>
+
+      <div class="rail-footer">
+        <div id="sseDot" class="dot warn" title="Conexão em tempo real com o servidor"></div>
+      </div>
+    </aside>
+
+    <!-- MAIN CONTENT -->
+    <div class="app-content">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="topbar-brand">
+            <h1 id="viewTitle">CentralZap 24h</h1>
+          </div>
+          <span id="onlineSessionsBadge" class="status-chip warn">
+            <span class="chip-dot"></span>
+            <span id="onlineSessionsText">0 contas online</span>
+          </span>
+          <span id="unreadTopBadge" class="status-chip unread hidden">0 não lidas</span>
+          <button id="btnTopPins" type="button" class="btn top-pin-btn" title="Abrir balões salvos do plantão ou criar novo recado">
+            <span>📌</span>
+            <span>Plantão</span>
+          </button>
+          <button id="btnTopUpdate" type="button" class="btn top-update-btn hidden" title="Nova atualização disponível — clique para baixar e instalar">
+            <span>🚀</span>
+            <span id="btnTopUpdateText">Atualização disponível</span>
+          </button>
+        </div>
+
+        <div class="topbar-right">
+          <button id="btnAccountModal" class="btn top-action" title="Minha Conta, Trocar Senha e Usuários">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+            <span id="currentUserName">Conta</span>
+            <span id="currentUserRolePill" class="role-pill hidden"></span>
+          </button>
+          <button id="btnDesktopNotify" class="btn top-action" title="Testar balão de notificação no Windows (funciona minimizado)">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+            <span>Testar balão</span>
+          </button>
+          <button id="btnSound" class="btn top-action" title="Som ao receber novas mensagens">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+            <span id="soundLabel">Som ligado</span>
+          </button>
+          <button id="btnLogout" class="btn top-action" title="Sair da conta">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            <span>Sair</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- FAIXA FINA OPÇÃO C: BALÕES DE MENSAGENS SALVAS (PASSAGEM DE PLANTÃO) -->
+      <div id="pinBar" class="pin-bar hidden" aria-label="Mensagens salvas para a equipe">
+        <button id="btnPinDrawer" type="button" class="pin-drawer-chip" title="Ver todas as mensagens salvas e histórico de concluídas">
+          <span>📌 Plantão</span>
+          <span id="pinBarCount" class="pin-count-badge">0</span>
+        </button>
+        <div id="pinBarPills" class="pin-pills-scroll"></div>
+        <button id="btnNewManualPin" type="button" class="pin-add-btn" title="Fixar um recado de plantão no topo para todos os operadores">+ Recado</button>
+      </div>
+
+      <!-- BALÃO FLUTUANTE / GAVETA DO PLANTÃO (POR CIMA DO SISTEMA) -->
+      <div id="pinOverlay" class="pin-overlay hidden" role="dialog" aria-label="Detalhes do balão de plantão">
+        <div id="pinOverlayContent"></div>
+      </div>
+
+      <div id="alertBar" class="alert-bar hidden"></div>
+
+      <!-- VIEW 1: CONVERSAS (UNIFICADA + 2 LADO A LADO) -->
+      <section id="view-inbox" class="view active inbox-shell">
+        <div id="phoneTabsBar" class="phone-tabs-bar">
+          <div id="phoneTabs" class="phone-tabs"></div>
+          <div class="row-gap">
+            <button id="btnSplitToggle" class="btn split-toggle-btn" title="Ver e responder 2 contas lado a lado">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
+              <span>Ver os 2 Lado a Lado</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- MODO 1 TELA -->
+        <div id="singleInboxWrap" class="inbox-grid">
+          <div class="col-tickets">
+            <div class="tickets-toolbar">
+              <div class="search-row">
+                <div class="search-input-wrap">
+                  <svg class="search-ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                  <input id="ticketSearch" type="text" placeholder="Pesquisar conversa ou número..." />
+                </div>
+                <button id="btnNewChatModal" class="btn new-chat-btn" data-perm="can_start_chat" title="Iniciar nova conversa">
+                  <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                </button>
+              </div>
+              <div class="filter-pills">
+                <button class="filter-pill active" data-chat-filter="all">Todas</button>
+                <button class="filter-pill" data-chat-filter="unread">Não lidas <span id="unreadFilterCount" class="pill-mini-count hidden">0</span></button>
+                <button class="filter-pill" data-chat-filter="direct">Individuais</button>
+                <button class="filter-pill" data-chat-filter="groups">Grupos</button>
+                <button class="filter-pill" data-chat-filter="contacts">Contatos <span id="contactsFilterCount" class="pill-mini-count hidden">0</span></button>
+              </div>
+            </div>
+            <div id="ticketsList" class="tickets-list">
+              <div class="empty-hint">Conecte suas contas na aba "Contas" para responder todas as mensagens aqui.</div>
+            </div>
+          </div>
+
+          <div class="col-chat">
+            <div id="chatEmpty" class="chat-empty">
+              <div class="chat-empty-card">
+                <div class="chat-empty-icon">
+                  <svg viewBox="0 0 32 32" width="34" height="34" aria-hidden="true">
+                    <path fill="#25d366" d="M16.01 4.8c-6.17 0-11.2 5.02-11.2 11.19 0 1.97.52 3.9 1.5 5.6L4.7 27.4l6.02-1.58a11.14 11.14 0 0 0 5.29 1.35h.01c6.17 0 11.19-5.02 11.19-11.2 0-2.99-1.16-5.8-3.28-7.91A11.11 11.11 0 0 0 16.01 4.8zm6.56 15.88c-.28.78-1.62 1.49-2.24 1.58-.57.09-1.3.12-2.1-.13-.49-.16-1.11-.36-1.91-.71-3.36-1.45-5.55-4.85-5.72-5.08-.17-.22-1.36-1.81-1.36-3.46s.86-2.46 1.17-2.79c.31-.33.67-.42.89-.42.22 0 .45 0 .64.01.21.01.49-.08.76.59.28.67.95 2.33 1.03 2.5.08.17.14.36.03.59-.11.22-.17.36-.34.56-.17.2-.35.44-.5.59-.17.17-.34.35-.15.69.2.34.86 1.42 1.86 2.31 1.28 1.14 2.36 1.5 2.69 1.67.34.17.53.14.73-.08.2-.22.84-.98 1.06-1.31.22-.34.45-.28.75-.17.31.11 1.95.92 2.29 1.09.34.17.56.25.64.39.08.14.08.81-.2 1.59z"/>
+                  </svg>
+                </div>
+                <h2>CentralZap 24h</h2>
+                <p class="muted">Selecione uma conversa à esquerda ou abra 2 contas WhatsApp ao mesmo tempo para atender sem trocar de janela.</p>
+                <div class="chat-empty-actions">
+                  <button id="btnEmptySplit" class="btn primary sm">Ver os 2 Lado a Lado</button>
+                  <button id="btnEmptyNewChat" class="btn secondary sm" data-perm="can_start_chat">Nova Conversa</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="chatActive" class="chat-active hidden">
+              <div class="chat-head">
+                <div class="chat-head-info">
+                  <div id="chatAvatar" class="avatar">?</div>
+                  <div class="chat-head-meta">
+                    <div class="chat-head-title-row">
+                      <div id="chatContactName" class="chat-name"></div>
+                      <span id="chatAccountTag" class="account-pill"></span>
+                    </div>
+                    <div id="chatContactSub" class="mono"></div>
+                    <div id="chatPresence" class="presence-line hidden"></div>
+                  </div>
+                </div>
+                <div class="row-gap">
+                  <button id="btnSyncMsgs" class="btn icon-btn sm-icon" title="Sincronizar mensagens desta conversa">
+                    <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <div id="messagesList" class="messages-list"></div>
+
+              <div id="replyPreview" class="reply-preview hidden">
+                <div>
+                  <div class="mono">Respondendo mensagem</div>
+                  <div id="replyPreviewText" class="reply-text"></div>
+                </div>
+                <button id="btnCancelReply" class="btn ghost sm" title="Cancelar resposta">✕</button>
+              </div>
+
+              <div id="pastePreview" class="paste-preview hidden">
+                <img id="pastePreviewImg" class="paste-thumb" alt="Prévia do print" />
+                <div class="paste-meta">
+                  <div id="pastePreviewName" class="paste-name">Print colado</div>
+                  <div class="mono">Digite uma legenda opcional e aperte <strong>Enter</strong> para enviar (<strong>Esc</strong> cancela)</div>
+                </div>
+                <button id="btnCancelPaste" class="btn ghost sm" title="Cancelar imagem">✕</button>
+              </div>
+
+              <div id="quickReplyPopup" class="qr-popup hidden"></div>
+
+              <div id="selectBar" class="select-bar hidden">
+                <div class="row-gap" style="min-width:0">
+                  <button id="btnCancelSelect" class="btn ghost sm" title="Cancelar seleção">✕</button>
+                  <strong id="selectCountLabel">0 selecionada(s)</strong>
+                  <span class="select-hint">Clique em outras mensagens para marcar várias</span>
+                </div>
+                <div class="row-gap">
+                  <button id="btnSelectPin" type="button" class="btn pin-action-btn sm">📌 Plantão</button>
+                  <button id="btnSelectForward" class="btn primary sm">Encaminhar →</button>
+                </div>
+              </div>
+
+              <div class="chat-composer">
+                <input id="chatFileInput" type="file" class="hidden" />
+                <button id="btnEmoji" type="button" class="btn icon-btn" title="Emojis">
+                  <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>
+                </button>
+                <button id="btnAttachFile" class="btn icon-btn" title="Anexar foto, vídeo ou documento">
+                  <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                </button>
+                <input id="chatInput" type="text" placeholder="Digite uma mensagem ou / para respostas rápidas..." />
+                <button id="btnRecordAudio" class="btn icon-btn" title="Gravar áudio pelo microfone">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+                </button>
+                <button id="btnSendMsg" class="btn send-btn" title="Enviar mensagem">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- MODO 2 CONTAS LADO A LADO -->
+        <div id="splitInboxWrap" class="split-grid hidden">
+          <div id="splitPane0" class="split-pane"></div>
+          <div id="splitPane1" class="split-pane"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: CONTAS WHATSAPP -->
+      <section id="view-phones" class="view">
+        <div class="view-pad phones-layout">
+          <div class="card card-elevated">
+            <div class="card-head">
+              <h2>Conectar Nova Conta</h2>
+              <span class="subtle-badge">Multi-WhatsApp</span>
+            </div>
+            <p class="muted">Adicione quantos celulares precisar. Todas as contas ficam disponíveis em abas ou lado a lado.</p>
+            <label>Identificador interno (sem espaços, ex.: celular-01)</label>
+            <input id="newSessionName" type="text" value="celular-01" placeholder="celular-01" />
+            <label>Nome de Exibição (ex.: Atendimento 1)</label>
+            <input id="newSessionLabel" type="text" placeholder="Atendimento Principal" />
+            <label class="check-row">
+              <input id="newSessionAutoReply" type="checkbox" />
+              Ativar mensagens automáticas nesta conta (opcional)
+            </label>
+            <label class="check-row">
+              <input id="newSessionHeadless" type="checkbox" checked />
+              Rodar em segundo plano (headless)
+            </label>
+            <button id="btnConnectSession" class="btn primary full mt-8">Conectar Conta / Gerar QR</button>
+          </div>
+
+          <div class="card card-elevated">
+            <div class="card-head">
+              <h2>Contas Cadastradas &amp; QR Codes</h2>
+              <span id="phonesCountBadge" class="subtle-badge">0 contas</span>
+            </div>
+            <div id="connectionsList" class="stack"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: RESPOSTAS RÁPIDAS & MENSAGENS AUTOMÁTICAS -->
+      <section id="view-auto" class="view">
+        <div id="autoViewGrid" class="view-pad grid-2">
+          <div class="card card-elevated">
+            <div class="card-head">
+              <h2>Respostas Rápidas</h2>
+              <span class="subtle-badge">Digite / no chat</span>
+            </div>
+            <p id="qrSubtitle" class="muted">Crie atalhos para responder dúvidas frequentes em segundos com um clique.</p>
+            <div id="qrCreateFormWrap" data-perm="can_manage_replies">
+              <div class="row-gap">
+                <div style="flex:1">
+                  <label>Atalho (ex.: /ola)</label>
+                  <input id="qrShortcut" type="text" placeholder="/ola" />
+                </div>
+                <div style="flex:1.4">
+                  <label>Título</label>
+                  <input id="qrTitle" type="text" placeholder="Saudação inicial" />
+                </div>
+              </div>
+              <label>Texto da Resposta</label>
+              <textarea id="qrContent" placeholder="Olá! Como posso ajudar você hoje?"></textarea>
+              <button id="btnCreateQR" class="btn primary">Salvar Resposta Rápida</button>
+            </div>
+            <div id="quickRepliesList" class="stack mt-16"></div>
+          </div>
+
+          <div id="autoRulesCard" class="card card-elevated" data-perm="can_manage_replies">
+            <div class="card-head">
+              <h2>Mensagens Automáticas</h2>
+              <span class="subtle-badge">Opcional por conta</span>
+            </div>
+            <p class="muted">Só envia nas contas onde <strong>Auto-Msg</strong> estiver ligado na aba Contas. Antes de enviar, o sistema mostra "digitando…" automaticamente.</p>
+            <label>Nome da Regra</label>
+            <input id="ruleName" type="text" placeholder="Ex.: Mensagem de Boas-vindas" />
+            <div class="row-gap">
+              <div style="flex:1">
+                <label>Quando disparar?</label>
+                <select id="ruleType">
+                  <option value="keyword">Palavra-Chave / Número</option>
+                  <option value="welcome">Boas-vindas Automática</option>
+                  <option value="off_hours">Fora de Horário / Plantão</option>
+                </select>
+              </div>
+              <div style="flex:1">
+                <label>Conta WhatsApp</label>
+                <select id="ruleSession">
+                  <option value="*">Todas as contas</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="ruleKeywordsWrap">
+              <label>Palavras-chave (separadas por vírgula, ex.: 1,oi,ajuda)</label>
+              <input id="ruleKeywords" type="text" placeholder="1,horario,endereco" />
+            </div>
+
+            <div id="ruleHoursWrap" class="row-gap hidden">
+              <div style="flex:1">
+                <label>Início (ex.: 22:00)</label>
+                <input id="ruleStartHour" type="text" value="22:00" />
+              </div>
+              <div style="flex:1">
+                <label>Fim (ex.: 06:00)</label>
+                <input id="ruleEndHour" type="text" value="06:00" />
+              </div>
+            </div>
+
+            <label>Texto da Mensagem</label>
+            <div class="mono" style="margin-bottom:6px">Variáveis: {nome} • {saudacao} • {hora}</div>
+            <textarea id="ruleReplyText" placeholder="Digite a resposta automática..."></textarea>
+            <button id="btnCreateRule" class="btn primary">Criar Regra</button>
+
+            <h3 class="mt-16">Regras Configuradas</h3>
+            <div id="autoRulesList" class="stack"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: PAINEL MODERNO (MULTI-WHATSAPP DASHBOARD) -->
+      <section id="view-dashboard" class="view">
+        <div class="view-pad dash-wrap">
+          <div class="dash-hero">
+            <div>
+              <div class="dash-eyebrow">CENTRALZAP 24H • AO VIVO</div>
+              <h2 id="dashGreeting" class="dash-title">Visão Geral das Contas</h2>
+              <div id="dashDate" class="muted">Atualizado agora</div>
+            </div>
+            <div class="dash-actions">
+              <button id="btnDashSplit" class="btn primary sm">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/></svg>
+                <span>Abrir 2 Lado a Lado</span>
+              </button>
+              <button id="btnDashAddPhone" class="btn secondary sm" data-perm="can_manage_sessions">+ Conectar Conta</button>
+              <button id="btnDashRefresh" class="btn secondary sm" title="Atualizar dados">↻ Atualizar</button>
+            </div>
+          </div>
+
+          <!-- 4 KPIs PRINCIPAIS -->
+          <div id="kpiGrid" class="kpi-grid"></div>
+
+          <!-- CONTAS WHATSAPP AO VIVO -->
+          <div class="dash-section">
+            <div class="dash-section-head">
+              <h3>Suas Contas WhatsApp</h3>
+              <span class="mono">Clique em uma conta para abrir suas conversas</span>
+            </div>
+            <div id="dashAccountsGrid" class="accounts-grid"></div>
+          </div>
+
+          <!-- GRÁFICO 24H + NÃO LIDAS AGORA -->
+          <div class="dash-bottom-grid">
+            <div class="card card-elevated">
+              <div class="card-head">
+                <div>
+                  <h2>Atividade nas Últimas 24h</h2>
+                  <div class="muted">Volume de mensagens por hora em todas as contas</div>
+                </div>
+                <div class="chart-legend">
+                  <span class="legend-item"><i class="lg-dot in"></i>Recebidas</span>
+                  <span class="legend-item"><i class="lg-dot out"></i>Enviadas</span>
+                </div>
+              </div>
+              <div id="chartHourly24h" class="hourly-chart"></div>
+            </div>
+
+            <div class="card card-elevated">
+              <div class="card-head">
+                <div>
+                  <h2>Não Lidas Agora</h2>
+                  <div class="muted">Clique para responder na hora</div>
+                </div>
+                <span id="dashPendingCount" class="subtle-badge">0</span>
+              </div>
+              <div id="dashPendingList" class="pending-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: AUDITORIA DE MENSAGENS E OPERADORES (SUPERVISOR) -->
+      <section id="view-audit" class="view">
+        <div class="view-pad dash-wrap">
+          <div class="dash-hero audit-hero">
+            <div>
+              <div class="dash-eyebrow audit-eyebrow">AUDITORIA &amp; COMPLIANCE • SOMENTE SUPERVISOR</div>
+              <h2 class="dash-title">Auditoria de Mensagens Apagadas e Operadores</h2>
+              <div class="muted">Registro imutável com o conteúdo original completo (texto, foto, áudio e documentos) de todas as exclusões.</div>
+            </div>
+            <div class="dash-actions">
+              <button id="btnAuditExport" class="btn primary sm">⬇ Exportar CSV (Excel)</button>
+              <button id="btnAuditRefresh" class="btn secondary sm" title="Atualizar auditoria">↻ Atualizar</button>
+            </div>
+          </div>
+
+          <div id="auditKpiGrid" class="kpi-grid"></div>
+
+          <div class="card card-elevated audit-filter-card">
+            <div class="audit-filters">
+              <div class="audit-filter-search">
+                <label for="auditSearch">Buscar no conteúdo original, operador ou contato</label>
+                <input id="auditSearch" type="text" placeholder="Ex.: senha, portão, nome do operador, telefone..." />
+              </div>
+              <div>
+                <label for="auditAction">Tipo de Evento</label>
+                <select id="auditAction">
+                  <option value="deletions">Todas as Exclusões</option>
+                  <option value="message_delete_everyone">Apagada para todos</option>
+                  <option value="message_delete_me">Apagada para mim</option>
+                  <option value="message_revoked_remote">Apagada no celular / contato</option>
+                  <option value="pins">Balões de Plantão (Salvas / Concluídas)</option>
+                  <option value="system">Eventos de sistema (Usuários/Contas)</option>
+                  <option value="all">Todos os registros</option>
+                </select>
+              </div>
+              <div>
+                <label for="auditActor">Operador / Usuário</label>
+                <select id="auditActor">
+                  <option value="">Todos os usuários</option>
+                </select>
+              </div>
+              <div>
+                <label for="auditSession">Conta WhatsApp</label>
+                <select id="auditSession">
+                  <option value="all">Todas as contas</option>
+                </select>
+              </div>
+              <div>
+                <label for="auditDays">Período</label>
+                <select id="auditDays">
+                  <option value="1">Últimas 24 horas</option>
+                  <option value="7">Últimos 7 dias</option>
+                  <option value="30" selected>Últimos 30 dias</option>
+                  <option value="0">Todo o histórico</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="card card-elevated">
+            <div class="card-head">
+              <div>
+                <h2>Histórico Detalhado de Auditoria</h2>
+                <div class="muted">As mídias apagadas ficam preservadas em servidor exclusivamente para supervisores.</div>
+              </div>
+              <span id="auditCountBadge" class="subtle-badge">0 registros</span>
+            </div>
+            <div id="auditList" class="audit-list"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- MODAL: NOVA CONVERSA -->
+  <div id="newChatModal" class="modal hidden">
+    <div class="modal-card new-chat-modal-card">
+      <h2>Nova Conversa</h2>
+      <label>Enviar por qual Conta WhatsApp?</label>
+      <select id="ncSession"></select>
+      <label>Escolher dos Contatos Sincronizados (opcional)</label>
+      <input id="ncContactSearch" type="text" placeholder="Buscar contato salvo no WhatsApp..." />
+      <div id="ncContactList" class="nc-contact-list"></div>
+      <label>Número WhatsApp com DDI + DDD (ex.: 5511999990000)</label>
+      <input id="ncPhone" type="text" placeholder="5511999990000" />
+      <label>Nome do Contato (opcional)</label>
+      <input id="ncName" type="text" placeholder="Ex.: João Silva" />
+      <label>Mensagem inicial (opcional)</label>
+      <textarea id="ncMessage" placeholder="Olá! Aqui é da CentralZap 24h..."></textarea>
+      <div class="row-gap mt-8" style="justify-content:flex-end">
+        <button id="btnCancelNewChat" class="btn secondary">Cancelar</button>
+        <button id="btnConfirmNewChat" class="btn primary">Iniciar Conversa</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: EDITAR CONTA -->
+  <div id="editPhoneModal" class="modal hidden">
+    <div class="modal-card">
+      <h2>Editar Conta WhatsApp</h2>
+      <div class="mono" style="margin-bottom:12px">Identificador: <strong id="epSessionName"></strong></div>
+      <label>Nome de Exibição</label>
+      <input id="epLabel" type="text" placeholder="Ex.: WhatsApp Atendimento 1" />
+      <div class="row-gap">
+        <div style="flex:1">
+          <label>Máx. auto-respostas / hora</label>
+          <input id="epMaxAuto" type="number" min="1" max="500" value="40" />
+        </div>
+        <div style="flex:1">
+          <label>Pausa humana (min)</label>
+          <input id="epPauseMin" type="number" min="0" max="1440" value="60" />
+        </div>
+      </div>
+      <label class="check-row">
+        <input id="epAutoReply" type="checkbox" />
+        Ativar mensagens automáticas nesta conta
+      </label>
+      <label class="check-row">
+        <input id="epIgnoreGroups" type="checkbox" />
+        Ocultar grupos na lista desta conta
+      </label>
+      <div class="row-gap mt-12" style="justify-content:flex-end">
+        <button id="btnCancelEditPhone" class="btn secondary">Cancelar</button>
+        <button id="btnSaveEditPhone" class="btn primary">Salvar Alterações</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: ENCAMINHAR MENSAGENS -->
+  <div id="forwardModal" class="modal hidden">
+    <div class="modal-card forward-modal-card">
+      <div class="card-head" style="margin-bottom:10px">
+        <div class="row-gap">
+          <h2 style="margin:0">Encaminhar mensagem</h2>
+          <span id="forwardSummary" class="subtle-badge">1 mensagem</span>
+        </div>
+        <button id="btnCloseForward" class="btn ghost sm" title="Fechar">✕</button>
+      </div>
+      <div class="search-input-wrap" style="margin-bottom:10px">
+        <svg class="search-ico" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="forwardSearch" type="text" placeholder="Pesquisar contato, grupo ou conta..." />
+      </div>
+      <button id="btnForwardToPin" type="button" class="fwd-to-pin-btn">
+        <span class="fwd-to-pin-ico">📌</span>
+        <div class="fwd-to-pin-txt">
+          <strong>Encaminhar para Balão de Plantão (topo do sistema)</strong>
+          <span>Salva estas mensagens junto com o contato em um balão novo ou já aberto</span>
+        </div>
+        <span class="fwd-to-pin-arrow">→</span>
+      </button>
+      <div id="forwardList" class="forward-list"></div>
+      <div class="row-gap mt-12" style="justify-content:space-between">
+        <span id="forwardSelectedInfo" class="mono">Nenhum destino selecionado</span>
+        <div class="row-gap">
+          <button id="btnCancelForward" class="btn secondary sm">Cancelar</button>
+          <button id="btnConfirmForward" class="btn primary sm" disabled>Encaminhar</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- FLOATING WHATSAPP MESSAGE MENU -->
+  <div id="msgContextMenu" class="msg-ctx-menu hidden" role="menu">
+    <div id="ctxEmojiBar" class="ctx-emoji-bar">
+      <button type="button" class="ctx-emoji" data-react="👍" title="Curtir">👍</button>
+      <button type="button" class="ctx-emoji" data-react="❤️" title="Amei">❤️</button>
+      <button type="button" class="ctx-emoji" data-react="😂" title="Risos">😂</button>
+      <button type="button" class="ctx-emoji" data-react="😮" title="Uau">😮</button>
+      <button type="button" class="ctx-emoji" data-react="😢" title="Triste">😢</button>
+      <button type="button" class="ctx-emoji" data-react="🙏" title="Obrigado">🙏</button>
+    </div>
+    <button type="button" class="ctx-item" data-ctx-action="reply">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>
+      <span>Responder</span>
+    </button>
+    <button type="button" class="ctx-item pin-accent" id="ctxPinBtn" data-ctx-action="pin">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+      <span>Salvar no Topo (Plantão)</span>
+    </button>
+    <button type="button" class="ctx-item" id="ctxForwardBtn" data-ctx-action="forward">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/></svg>
+      <span>Encaminhar</span>
+    </button>
+    <button type="button" class="ctx-item" id="ctxSelectBtn" data-ctx-action="select">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+      <span>Selecionar mensagens</span>
+    </button>
+    <button type="button" class="ctx-item" id="ctxCopyBtn" data-ctx-action="copy">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+      <span>Copiar texto</span>
+    </button>
+    <div id="ctxDelSep" class="ctx-sep"></div>
+    <button type="button" class="ctx-item danger" id="ctxDelAllBtn" data-ctx-action="delete-all">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+      <span>Apagar para todos</span>
+    </button>
+    <button type="button" class="ctx-item danger" id="ctxDelMeBtn" data-ctx-action="delete-me">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
+      <span>Apagar para mim</span>
+    </button>
+  </div>
+
+  <!-- FLOATING WHATSAPP EMOJI PICKER -->
+  <div id="emojiPicker" class="emoji-picker hidden" role="dialog" aria-label="Selecionar emoji">
+    <div class="emoji-picker-head">
+      <div class="emoji-tabs" id="emojiTabs"></div>
+      <input id="emojiSearch" type="text" placeholder="Pesquisar emoji (ex.: joia, riso, coração)..." />
+    </div>
+    <div id="emojiGrid" class="emoji-grid"></div>
+  </div>
+
+  <!-- MODAL: MINHA CONTA, TROCAR SENHA & USUÁRIOS -->
+  <div id="accountModal" class="modal hidden">
+    <div class="modal-card account-modal-card">
+      <div class="card-head" style="margin-bottom:10px">
+        <div>
+          <h2 style="margin:0">Minha Conta &amp; Acesso</h2>
+          <div id="accountProfileMeta" class="mono" style="margin-top:2px"></div>
+        </div>
+        <button id="btnCloseAccount" class="btn ghost sm" title="Fechar">✕</button>
+      </div>
+
+      <div class="account-section">
+        <div class="account-update-row">
+          <div>
+            <div style="font-weight:700;font-size:13.5px">CentralZap 24h <span id="accountVersionBadge" class="subtle-badge">v1.1.0</span></div>
+            <div id="accountUpdateSub" class="mono" style="margin-top:2px">Atualizações automáticas via GitHub Releases</div>
+          </div>
+          <button id="btnOpenUpdateModal" type="button" class="btn secondary sm">🚀 Atualizações</button>
+        </div>
+        <hr />
+        <h3>Trocar Minha Senha</h3>
+        <div class="row-gap">
+          <div style="flex:1">
+            <label for="curPassInput">Senha atual</label>
+            <input id="curPassInput" type="password" placeholder="Senha atual" autocomplete="current-password" />
+          </div>
+          <div style="flex:1">
+            <label for="newPassInput">Nova senha (mín. 8)</label>
+            <input id="newPassInput" type="password" placeholder="Nova senha" autocomplete="new-password" />
+          </div>
+        </div>
+        <label for="confirmPassInput">Confirmar nova senha</label>
+        <input id="confirmPassInput" type="password" placeholder="Repita a nova senha" autocomplete="new-password" />
+        <div id="changePassMsg" class="account-feedback hidden"></div>
+        <button id="btnChangePass" class="btn primary sm">Salvar Nova Senha</button>
+      </div>
+
+      <div id="adminUsersSection" class="account-section hidden">
+        <hr />
+        <h3>Gerenciar Usuários (Supervisor)</h3>
+        <div class="row-gap">
+          <div style="flex:1">
+            <label for="newUserName">Nome</label>
+            <input id="newUserName" type="text" placeholder="Ex.: Carlos" />
+          </div>
+          <div style="flex:1">
+            <label for="newUserEmail">Usuário (login)</label>
+            <input id="newUserEmail" type="text" placeholder="Ex.: operador1" autocapitalize="off" spellcheck="false" />
+          </div>
+        </div>
+        <div class="row-gap">
+          <div style="flex:1">
+            <label for="newUserPass">Senha (mín. 8)</label>
+            <input id="newUserPass" type="password" placeholder="Senha forte" />
+          </div>
+          <div style="flex:1">
+            <label for="newUserRole">Perfil</label>
+            <select id="newUserRole">
+              <option value="operator">Operador (somente atendimento)</option>
+              <option value="admin">Supervisor (total + auditoria)</option>
+            </select>
+          </div>
+        </div>
+        <button id="btnAddUser" class="btn secondary sm">Cadastrar Usuário</button>
+        <div id="accountUsersList" class="users-list mt-12"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: EDITAR PRIVILÉGIOS DE USUÁRIO CADASTRADO -->
+  <div id="editUserModal" class="modal modal-top hidden">
+    <div class="modal-card edit-user-card">
+      <div class="card-head" style="margin-bottom:10px">
+        <div>
+          <h2 style="margin:0">Editar Privilégios da Conta</h2>
+          <div id="euSubtitle" class="mono" style="margin-top:2px"></div>
+        </div>
+        <button id="btnCloseEditUser" class="btn ghost sm" title="Fechar">✕</button>
+      </div>
+
+      <div class="row-gap">
+        <div style="flex:1">
+          <label for="euName">Nome</label>
+          <input id="euName" type="text" placeholder="Nome do usuário" />
+        </div>
+        <div style="flex:1">
+          <label for="euEmail">Usuário (login)</label>
+          <input id="euEmail" type="text" placeholder="Ex.: operador1" autocapitalize="off" spellcheck="false" />
+        </div>
+      </div>
+
+      <div class="row-gap">
+        <div style="flex:1">
+          <label for="euRole">Perfil de Acesso</label>
+          <select id="euRole">
+            <option value="operator">Operador (personalizável abaixo)</option>
+            <option value="admin">Supervisor (acesso total)</option>
+          </select>
+        </div>
+        <div style="flex:1">
+          <label for="euNewPass">Redefinir senha (opcional)</label>
+          <input id="euNewPass" type="password" placeholder="Deixe vazio para manter" autocomplete="new-password" />
+        </div>
+      </div>
+
+      <label class="check-row" style="margin:8px 0 10px">
+        <input id="euActive" type="checkbox" checked />
+        <span>Conta ativa (pode fazer login no sistema)</span>
+      </label>
+
+      <div class="perm-section-head">Privilégios Granulares</div>
+      <div id="euPermsHint" class="perm-hint hidden">Supervisores possuem acesso total a todas as funções e à auditoria automaticamente.</div>
+      <div id="euPermsGrid" class="perm-grid">
+        <label class="perm-item">
+          <input id="euPermDelete" type="checkbox" />
+          <div>
+            <strong>Apagar mensagens</strong>
+            <span>Permite apagar mensagens para todos ou para si (sempre auditado)</span>
+          </div>
+        </label>
+        <label class="perm-item">
+          <input id="euPermForward" type="checkbox" />
+          <div>
+            <strong>Encaminhar mensagens</strong>
+            <span>Permite encaminhar e selecionar múltiplas mensagens</span>
+          </div>
+        </label>
+        <label class="perm-item">
+          <input id="euPermStartChat" type="checkbox" />
+          <div>
+            <strong>Iniciar nova conversa</strong>
+            <span>Permite abrir conversas com novos números pelo botão +</span>
+          </div>
+        </label>
+        <label class="perm-item">
+          <input id="euPermDashboard" type="checkbox" />
+          <div>
+            <strong>Visualizar aba Painel</strong>
+            <span>Acesso às métricas em tempo real e gráfico de atividade</span>
+          </div>
+        </label>
+        <label class="perm-item">
+          <input id="euPermSessions" type="checkbox" />
+          <div>
+            <strong>Gerenciar Contas WhatsApp</strong>
+            <span>Acesso à aba Contas para conectar QR Code, editar ou desconectar</span>
+          </div>
+        </label>
+        <label class="perm-item">
+          <input id="euPermReplies" type="checkbox" />
+          <div>
+            <strong>Editar Respostas Rápidas &amp; Automático</strong>
+            <span>Criar/excluir atalhos / e regras de mensagem automática</span>
+          </div>
+        </label>
+        <label class="perm-item">
+          <input id="euPermAudit" type="checkbox" />
+          <div>
+            <strong>Acessar Auditoria &amp; Mensagens Apagadas</strong>
+            <span>Ver aba Auditoria, exportar CSV e ver balões vermelhos no chat</span>
+          </div>
+        </label>
+        <label class="perm-item">
+          <input id="euPermResolvePins" type="checkbox" />
+          <div>
+            <strong>Concluir balões de plantão</strong>
+            <span>Permite marcar mensagens salvas no topo como concluídas (sempre auditado)</span>
+          </div>
+        </label>
+      </div>
+
+      <div class="row-gap mt-12" style="justify-content:flex-end">
+        <button id="btnCancelEditUser" class="btn secondary sm">Cancelar</button>
+        <button id="btnSaveEditUser" class="btn primary sm">Salvar Privilégios</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: SALVAR MENSAGEM / MÚLTIPLAS CONVERSAS NO TOPO (PLANTÃO) -->
+  <div id="pinModal" class="modal modal-top hidden">
+    <div class="modal-card pin-modal-card">
+      <div class="card-head" style="margin-bottom:10px">
+        <div class="row-gap">
+          <span class="pin-modal-ico" aria-hidden="true">📌</span>
+          <h2 id="pinModalTitle" style="margin:0">Salvar no Topo (Plantão)</h2>
+        </div>
+        <button id="btnClosePinModal" type="button" class="btn ghost sm" title="Fechar">✕</button>
+      </div>
+
+      <div id="pinMsgPreviewBox" class="pin-msg-preview hidden">
+        <div id="pinMsgPreviewMeta" class="pin-msg-preview-meta"></div>
+        <div id="pinMsgPreviewBody" class="pin-msg-preview-body"></div>
+      </div>
+
+      <div id="pinTargetWrap" class="pin-target-wrap hidden">
+        <label style="margin:0 0 6px">Onde salvar?</label>
+        <label class="pin-group-opt">
+          <input id="pinTargetNew" type="radio" name="pinTargetMode" value="new" checked />
+          <span><strong>Criar um novo balão</strong> no topo</span>
+        </label>
+        <label class="pin-group-opt">
+          <input id="pinTargetAppend" type="radio" name="pinTargetMode" value="append" />
+          <span><strong>Encaminhar para um balão já aberto</strong> (junta contato + mensagens)</span>
+        </label>
+        <select id="pinTargetSelect" class="hidden" style="margin-top:6px"></select>
+      </div>
+
+      <div id="pinTicketPickerWrap" class="pin-picker-wrap">
+        <div class="pin-picker-head">
+          <label for="pinTicketSearch" style="margin:0">Selecionar Conversas (1 ou mais)</label>
+          <div class="row-gap">
+            <span id="pinSelectedCount" class="subtle-badge">0 selecionadas</span>
+            <button id="btnPinFilterAll" type="button" class="pin-mini-filter active">Todas</button>
+            <button id="btnPinFilterUnread" type="button" class="pin-mini-filter">Não lidas</button>
+            <button id="btnPinClearSel" type="button" class="pin-mini-filter hidden" title="Desmarcar conversas">Limpar</button>
+          </div>
+        </div>
+        <input id="pinTicketSearch" type="text" placeholder="Pesquisar conversas por nome, telefone ou conta..." />
+        <div id="pinSelectedChips" class="pin-selected-chips hidden"></div>
+        <div id="pinTicketList" class="pin-ticket-list"></div>
+      </div>
+
+      <div id="pinGroupModeWrap" class="pin-group-mode hidden">
+        <label class="pin-group-opt">
+          <input id="pinModeSingle" type="radio" name="pinGroupMode" value="single" checked />
+          <span><strong>Agrupar em 1 balão</strong> (lista com todas as conversas juntas)</span>
+        </label>
+        <label class="pin-group-opt">
+          <input id="pinModeSeparate" type="radio" name="pinGroupMode" value="separate" />
+          <span><strong>Criar 1 balão por conversa</strong> (separados lá no topo)</span>
+        </label>
+      </div>
+
+      <div id="pinManualFields">
+        <label for="pinManualContact">Título / Assunto do Balão (opcional)</label>
+        <input id="pinManualContact" type="text" placeholder="Se vazio, usa automaticamente o nome das conversas selecionadas" maxlength="120" />
+      </div>
+
+      <label>Prioridade do Balão</label>
+      <div id="pinPrioGroup" class="pin-prio-group">
+        <button type="button" class="pin-prio-btn prio-urgent" data-pin-prio="urgent">🔴 Urgente</button>
+        <button type="button" class="pin-prio-btn prio-warn active" data-pin-prio="warn">🟡 Atenção</button>
+        <button type="button" class="pin-prio-btn prio-normal" data-pin-prio="normal">🔵 Normal</button>
+      </div>
+
+      <label for="pinNoteInput">Observação / Recado para a equipe</label>
+      <textarea id="pinNoteInput" rows="2" placeholder="Ex.: Conversas que não deu tempo de ler no horário de pico — verificar no próximo turno..." maxlength="500"></textarea>
+
+      <div class="row-gap mt-12" style="justify-content:flex-end">
+        <button id="btnCancelPin" type="button" class="btn secondary sm">Cancelar</button>
+        <button id="btnSavePin" type="button" class="btn primary sm">📌 Salvar no Topo</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: ATUALIZAÇÕES DO SISTEMA (GITHUB RELEASES — IGUAL ID PULSE) -->
+  <div id="updateModal" class="modal modal-top hidden">
+    <div class="modal-card update-modal-card">
+      <div class="card-head" style="margin-bottom:12px">
+        <div class="row-gap">
+          <span style="font-size:19px" aria-hidden="true">🚀</span>
+          <div>
+            <h2 style="margin:0">Atualizações do CentralZap 24h</h2>
+            <div class="mono">Versão instalada: <strong id="updCurVersion">v1.1.0</strong> • Fox Protege</div>
+          </div>
+        </div>
+        <button id="btnCloseUpdateModal" type="button" class="btn ghost sm" title="Fechar">✕</button>
+      </div>
+
+      <div id="updStatusCard" class="upd-status-card">
+        <div class="upd-status-head">
+          <span id="updStatusIcon" class="upd-status-icon">🔄</span>
+          <div style="min-width:0;flex:1">
+            <div id="updStatusTitle" class="upd-status-title">Pronto para verificar atualizações</div>
+            <div id="updStatusSub" class="upd-status-sub">Configure o repositório GitHub abaixo para atualizar todos os postos com 1 clique.</div>
+          </div>
+        </div>
+
+        <div id="updProgressWrap" class="upd-progress-wrap hidden">
+          <div class="upd-progress-bar">
+            <div id="updProgressFill" class="upd-progress-fill" style="width:0%"></div>
+          </div>
+          <div id="updProgressLabel" class="upd-progress-label">0%</div>
+        </div>
+
+        <div id="updNotesBox" class="upd-notes-box hidden">
+          <div class="upd-notes-label">Novidades desta versão</div>
+          <div id="updNotesText" class="upd-notes-text"></div>
+        </div>
+
+        <div class="upd-safe-note">🛡️ Seus dados, conversas, usuários e sessões do WhatsApp são 100% preservados durante a atualização.</div>
+
+        <div class="upd-actions">
+          <button id="btnUpdCheck" type="button" class="btn secondary sm">↻ Verificar Agora</button>
+          <button id="btnUpdDownload" type="button" class="btn primary sm hidden">⬇ Baixar Atualização</button>
+          <button id="btnUpdInstall" type="button" class="btn primary sm hidden">🚀 Instalar e Reiniciar Agora</button>
+        </div>
+      </div>
+
+      <div id="updConfigSection" class="upd-config-section hidden">
+        <hr />
+        <h3 style="margin:0 0 8px;font-size:13.5px">Configurar Canal GitHub Releases (Supervisor)</h3>
+        <label for="updRepoInput">Repositório GitHub (dono/repositorio)</label>
+        <input id="updRepoInput" type="text" placeholder="Ex.: foxprotege/centralzap-24h" autocapitalize="off" spellcheck="false" />
+
+        <label for="updTokenInput">Token de Acesso GitHub <span class="mono">(opcional — só para repositório privado)</span></label>
+        <div class="row-gap">
+          <input id="updTokenInput" type="password" placeholder="Deixe vazio se o repositório for público" autocomplete="off" style="margin:0;flex:1" />
+          <button id="btnUpdClearToken" type="button" class="btn ghost sm hidden" title="Remover token salvo">Limpar token</button>
+        </div>
+
+        <label class="check-row" style="margin:10px 0 10px">
+          <input id="updAutoCheck" type="checkbox" checked />
+          <span>Verificar atualizações automaticamente em segundo plano</span>
+        </label>
+
+        <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap">
+          <span class="mono" style="font-size:11px">Anexe <strong>CentralZap24h-Setup-X.Y.Z.exe</strong> e <strong>latest.json</strong> na Release.</span>
+          <button id="btnUpdSaveCfg" type="button" class="btn primary sm">Salvar e Verificar</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="msgNotifyStack" class="notify-stack"></div>
+  <div id="globalToast" class="global-toast hidden"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

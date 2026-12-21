@@ -1,0 +1,18 @@
+{
+  "name": "centralzap-24h",
+  "version": "1.1.0",
+  "private": true,
+  "description": "CentralZap 24h — Central Multi-WhatsApp para Portaria Remota",
+  "main": "src/server.js",
+  "centralzap": {
+    "publisher": "Fox Protege",
+    "githubRepo": "MoisesBraca/centralzap-24h"
+  },
+  "scripts": {
+    "start": "node --no-warnings src/server.js",
+    "build:exe": "powershell -ExecutionPolicy Bypass -File build/build-release.ps1"
+  },
+  "dependencies": {
+    "@wppconnect-team/wppconnect": "latest"
+  }
+}

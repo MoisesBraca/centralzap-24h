@@ -1,0 +1,595 @@
+const fs = require('fs');
+const path = require('path');
+const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+
+const PKG_PATH = path.join(__dirname, '..', 'package.json');
+let PKG = { version: '1.1.0', centralzap: {} };
+try {
+  PKG = JSON.parse(fs.readFileSync(PKG_PATH, 'utf8'));
+} catch {}
+
+const CURRENT_VERSION = String(PKG.version || '1.1.0').trim();
+const DEFAULT_GITHUB_REPO = String(process.env.WPP_GITHUB_REPO || PKG.centralzap?.githubRepo || '').trim();
+const GITHUB_REPO_RE = /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/;
+
+const ALLOWED_UPDATE_HOSTS = new Set([
+  'api.github.com',
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'github-releases.githubusercontent.com',
+  'raw.githubusercontent.com',
+]);
+
+function normalizeVersion(v) {
+  return String(v || '')
+    .trim()
+    .replace(/^v/i, '')
+    .split('-')[0]
+    .split('+')[0];
+}
+
+function compareSemver(a, b) {
+  const pa = normalizeVersion(a).split('.').map((x) => parseInt(x, 10) || 0);
+  const pb = normalizeVersion(b).split('.').map((x) => parseInt(x, 10) || 0);
+  const len = Math.max(3, pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const na = pa[i] || 0;
+    const nb = pb[i] || 0;
+    if (na > nb) return 1;
+    if (na < nb) return -1;
+  }
+  return 0;
+}
+
+function isValidGithubRepo(repo) {
+  return GITHUB_REPO_RE.test(String(repo || '').trim());
+}
+
+function isAllowedUpdateUrl(rawUrl) {
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (process.env.NODE_ENV === 'test' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost')) {
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  }
+  if (u.protocol !== 'https:') return false;
+  const host = u.hostname.toLowerCase();
+  if (ALLOWED_UPDATE_HOSTS.has(host)) return true;
+  if (host.endsWith('.githubusercontent.com')) return true;
+  return false;
+}
+
+function requestWithRedirects(rawUrl, headers = {}, maxRedirects = 5) {
+  return new Promise((resolve, reject) => {
+    const go = (targetUrl, currentHeaders, hops) => {
+      if (!isAllowedUpdateUrl(targetUrl)) {
+        return reject(new Error('URL de atualização não permitida por política de segurança.'));
+      }
+      const u = new URL(targetUrl);
+      const client = u.protocol === 'http:' ? http : https;
+      const req = client.get(
+        u,
+        {
+          headers: {
+            'User-Agent': `CentralZap24h/${CURRENT_VERSION}`,
+            ...currentHeaders,
+          },
+          timeout: 30000,
+        },
+        (res) => {
+          const status = res.statusCode || 0;
+          if ([301, 302, 303, 307, 308].includes(status) && res.headers.location) {
+            res.resume();
+            if (hops >= maxRedirects) return reject(new Error('Muitos redirecionamentos ao baixar atualização.'));
+            const nextUrl = new URL(res.headers.location, targetUrl).toString();
+            const nextHeaders = { ...currentHeaders };
+            // Strip Authorization header when redirecting to CDN/S3 signed URLs
+            if (new URL(nextUrl).hostname.toLowerCase() !== u.hostname.toLowerCase()) {
+              delete nextHeaders.Authorization;
+            }
+            return go(nextUrl, nextHeaders, hops + 1);
+          }
+          resolve(res);
+        }
+      );
+      req.on('timeout', () => {
+        req.destroy(new Error('Tempo esgotado ao conectar ao servidor de atualizações.'));
+      });
+      req.on('error', reject);
+    };
+    go(rawUrl, headers, 0);
+  });
+}
+
+async function fetchJson(rawUrl, headers = {}, maxBytes = 2 * 1024 * 1024) {
+  const res = await requestWithRedirects(rawUrl, headers);
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    res.on('data', (c) => {
+      size += c.length;
+      if (size > maxBytes) {
+        res.destroy(new Error('Resposta de atualização muito grande.'));
+        return;
+      }
+      chunks.push(c);
+    });
+    res.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8');
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        let errMsg = `HTTP ${res.statusCode}`;
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed?.message) errMsg = `${errMsg}: ${parsed.message}`;
+        } catch {}
+        const err = new Error(errMsg);
+        err.statusCode = res.statusCode;
+        return reject(err);
+      }
+      try {
+        resolve(JSON.parse(text));
+      } catch {
+        reject(new Error('Resposta JSON inválida do servidor de atualizações.'));
+      }
+    });
+    res.on('error', reject);
+  });
+}
+
+class AutoUpdater {
+  constructor({ dataDir, onStatusChange = null } = {}) {
+    this.dataDir = dataDir;
+    this.updatesDir = path.join(dataDir, 'updates');
+    this.configFile = path.join(dataDir, 'update-config.json');
+    this.onStatusChange = typeof onStatusChange === 'function' ? onStatusChange : () => {};
+    this.config = this.loadConfig();
+    this.activeDownload = null;
+    this.state = {
+      currentVersion: CURRENT_VERSION,
+      status: this.config.githubRepo ? 'idle' : 'unconfigured',
+      githubRepo: this.config.githubRepo,
+      hasToken: Boolean(this.config.githubToken),
+      autoCheck: this.config.autoCheck !== false,
+      latestVersion: null,
+      releaseName: '',
+      releaseNotes: '',
+      publishedAt: '',
+      releaseUrl: '',
+      assetName: '',
+      assetSize: 0,
+      downloadUrl: '',
+      downloadApiUrl: '',
+      expectedSha256: '',
+      downloadedBytes: 0,
+      totalBytes: 0,
+      progress: 0,
+      downloadedFile: '',
+      lastCheckedAt: 0,
+      error: '',
+      isPackagedApp: Boolean(process.env.WPP_INSTALL_DIR || fs.existsSync(path.join(__dirname, '..', '..', 'CentralZap24h.exe'))),
+    };
+  }
+
+  loadConfig() {
+    let saved = {};
+    try {
+      if (fs.existsSync(this.configFile)) {
+        saved = JSON.parse(fs.readFileSync(this.configFile, 'utf8')) || {};
+      }
+    } catch {}
+    const repo = String(saved.githubRepo || DEFAULT_GITHUB_REPO || '').trim();
+    const token = String(saved.githubToken || process.env.WPP_GITHUB_TOKEN || '').trim();
+    const autoCheck = saved.autoCheck !== undefined ? Boolean(saved.autoCheck) : true;
+    return { githubRepo: repo, githubToken: token, autoCheck };
+  }
+
+  saveConfig({ githubRepo, githubToken, autoCheck } = {}) {
+    const nextRepo = githubRepo !== undefined ? String(githubRepo || '').trim() : this.config.githubRepo;
+    if (nextRepo && !isValidGithubRepo(nextRepo)) {
+      throw new Error('Repositório GitHub inválido. Use o formato "usuario/repositorio" (ex.: foxprotege/centralzap-24h).');
+    }
+    const nextAuto = autoCheck !== undefined ? Boolean(autoCheck) : this.config.autoCheck;
+    let nextToken = this.config.githubToken;
+    if (githubToken !== undefined) {
+      const cleaned = String(githubToken || '').trim();
+      if (cleaned === '__CLEAR__') nextToken = '';
+      else if (cleaned.length > 0) nextToken = cleaned;
+    }
+
+    this.config = { githubRepo: nextRepo, githubToken: nextToken, autoCheck: nextAuto };
+    try {
+      if (!fs.existsSync(this.dataDir)) fs.mkdirSync(this.dataDir, { recursive: true });
+      fs.writeFileSync(this.configFile, JSON.stringify(this.config, null, 2), { mode: 0o600 });
+    } catch (err) {
+      throw new Error('Não foi possível salvar a configuração de atualização: ' + err.message);
+    }
+
+    this.patchState({
+      githubRepo: this.config.githubRepo,
+      hasToken: Boolean(this.config.githubToken),
+      autoCheck: this.config.autoCheck,
+      status: this.config.githubRepo ? (this.state.status === 'unconfigured' ? 'idle' : this.state.status) : 'unconfigured',
+      error: '',
+    });
+    return this.getPublicState();
+  }
+
+  getPublicState() {
+    return {
+      currentVersion: this.state.currentVersion,
+      status: this.state.status,
+      githubRepo: this.state.githubRepo,
+      hasToken: this.state.hasToken,
+      autoCheck: this.state.autoCheck,
+      latestVersion: this.state.latestVersion,
+      releaseName: this.state.releaseName,
+      releaseNotes: this.state.releaseNotes,
+      publishedAt: this.state.publishedAt,
+      releaseUrl: this.state.releaseUrl,
+      assetName: this.state.assetName,
+      assetSize: this.state.assetSize,
+      expectedSha256: this.state.expectedSha256 ? `${this.state.expectedSha256.slice(0, 12)}...` : '',
+      hasSha256: Boolean(this.state.expectedSha256),
+      downloadedBytes: this.state.downloadedBytes,
+      totalBytes: this.state.totalBytes,
+      progress: this.state.progress,
+      readyToInstall: this.state.status === 'ready' && Boolean(this.state.downloadedFile && fs.existsSync(this.state.downloadedFile)),
+      lastCheckedAt: this.state.lastCheckedAt,
+      error: this.state.error,
+      isPackagedApp: this.state.isPackagedApp,
+    };
+  }
+
+  patchState(patch, emit = true) {
+    Object.assign(this.state, patch);
+    if (emit) this.onStatusChange(this.getPublicState());
+  }
+
+  getApiHeaders(extra = {}) {
+    const h = { Accept: 'application/vnd.github+json', ...extra };
+    if (this.config.githubToken) h.Authorization = `Bearer ${this.config.githubToken}`;
+    return h;
+  }
+
+  async checkForUpdates({ silent = false } = {}) {
+    if (this.state.status === 'downloading' || this.state.status === 'installing') {
+      return this.getPublicState();
+    }
+    const testApiUrl = process.env.NODE_ENV === 'test' ? process.env.WPP_UPDATER_TEST_URL || '' : '';
+    const repo = this.config.githubRepo;
+    if (!repo && !testApiUrl) {
+      this.patchState({ status: 'unconfigured', error: '' }, !silent);
+      return this.getPublicState();
+    }
+
+    this.patchState({ status: 'checking', error: '' }, !silent);
+    const apiUrl = testApiUrl || `https://api.github.com/repos/${repo}/releases/latest`;
+
+    try {
+      const release = await fetchJson(apiUrl, this.getApiHeaders());
+      const assets = Array.isArray(release.assets) ? release.assets : [];
+
+      // Look for CentralZap24h-Setup-*.exe asset
+      const setupAsset =
+        assets.find((a) => /^CentralZap24h[-_.]Setup.*\.exe$/i.test(String(a.name || ''))) ||
+        assets.find((a) => /setup.*\.exe$/i.test(String(a.name || ''))) ||
+        assets.find((a) => /\.exe$/i.test(String(a.name || '')));
+
+      // Optional latest.json manifest for SHA-256 verification and structured release notes
+      const manifestAsset = assets.find((a) => /^latest\.json$/i.test(String(a.name || '')));
+      let manifest = null;
+      if (manifestAsset) {
+        try {
+          const manifestUrl = this.config.githubToken && manifestAsset.url ? manifestAsset.url : manifestAsset.browser_download_url;
+          const mHeaders = this.config.githubToken && manifestAsset.url
+            ? this.getApiHeaders({ Accept: 'application/octet-stream' })
+            : {};
+          manifest = await fetchJson(manifestUrl, mHeaders, 512 * 1024);
+        } catch {}
+      }
+
+      const latestVersion = normalizeVersion(manifest?.version || release.tag_name || release.name || '');
+      if (!latestVersion) {
+        throw new Error('Release encontrada no GitHub não possui número de versão válido (ex.: v1.2.0).');
+      }
+
+      // Extract SHA-256 from latest.json OR GitHub native asset.digest ("sha256:...")
+      let expectedSha256 = String(manifest?.sha256 || '').trim().toLowerCase();
+      if (!expectedSha256 && setupAsset?.digest && String(setupAsset.digest).startsWith('sha256:')) {
+        expectedSha256 = String(setupAsset.digest).slice(7).trim().toLowerCase();
+      }
+      if (expectedSha256 && !/^[a-f0-9]{64}$/.test(expectedSha256)) expectedSha256 = '';
+
+      const isNewer = compareSemver(latestVersion, CURRENT_VERSION) > 0;
+      const now = Date.now();
+
+      if (!isNewer) {
+        this.patchState({
+          status: 'up-to-date',
+          latestVersion,
+          releaseName: String(release.name || `v${latestVersion}`),
+          releaseNotes: String(manifest?.notes || release.body || '').trim(),
+          publishedAt: String(release.published_at || manifest?.releasedAt || ''),
+          releaseUrl: String(release.html_url || ''),
+          assetName: setupAsset?.name || '',
+          assetSize: Number(setupAsset?.size || 0),
+          downloadUrl: '',
+          downloadApiUrl: '',
+          expectedSha256,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          progress: 0,
+          lastCheckedAt: now,
+          error: '',
+        });
+        return this.getPublicState();
+      }
+
+      if (!setupAsset) {
+        throw new Error(`Nova versão v${latestVersion} encontrada, mas o arquivo CentralZap24h-Setup-${latestVersion}.exe não foi anexado na Release.`);
+      }
+
+      // Check if already downloaded and verified on disk
+      const safeName = path.basename(String(setupAsset.name)).replace(/[^a-zA-Z0-9._-]/g, '_');
+      const cachedPath = path.join(this.updatesDir, safeName);
+      let alreadyReady = false;
+      if (fs.existsSync(cachedPath)) {
+        try {
+          const st = fs.statSync(cachedPath);
+          if (st.size > 1024 * 1024 && (!setupAsset.size || st.size === Number(setupAsset.size))) {
+            if (!expectedSha256) {
+              alreadyReady = true;
+            } else {
+              const h = crypto.createHash('sha256').update(fs.readFileSync(cachedPath)).digest('hex');
+              alreadyReady = h === expectedSha256;
+            }
+          }
+        } catch {}
+      }
+
+      this.patchState({
+        status: alreadyReady ? 'ready' : 'available',
+        latestVersion,
+        releaseName: String(release.name || `CentralZap 24h v${latestVersion}`),
+        releaseNotes: String(manifest?.notes || release.body || '').trim(),
+        publishedAt: String(release.published_at || manifest?.releasedAt || ''),
+        releaseUrl: String(release.html_url || ''),
+        assetName: safeName,
+        assetSize: Number(setupAsset.size || manifest?.size || 0),
+        downloadUrl: String(setupAsset.browser_download_url || ''),
+        downloadApiUrl: String(setupAsset.url || ''),
+        expectedSha256,
+        downloadedBytes: alreadyReady ? Number(setupAsset.size || 0) : 0,
+        totalBytes: Number(setupAsset.size || manifest?.size || 0),
+        progress: alreadyReady ? 100 : 0,
+        downloadedFile: alreadyReady ? cachedPath : '',
+        lastCheckedAt: now,
+        error: '',
+      });
+      return this.getPublicState();
+    } catch (err) {
+      let friendly = err?.message || 'Erro ao verificar atualizações.';
+      if (err?.statusCode === 404) {
+        friendly = 'Nenhuma Release publicada neste repositório GitHub (ou repositório privado sem token).';
+      } else if (err?.statusCode === 401 || err?.statusCode === 403) {
+        friendly = 'Acesso negado pelo GitHub (verifique o Token ou o limite de requisições).';
+      }
+      this.patchState({
+        status: 'error',
+        lastCheckedAt: Date.now(),
+        error: friendly,
+      });
+      return this.getPublicState();
+    }
+  }
+
+  async downloadUpdate() {
+    if (this.state.status === 'ready' && this.state.downloadedFile && fs.existsSync(this.state.downloadedFile)) {
+      return this.getPublicState();
+    }
+    if (this.activeDownload) return this.activeDownload;
+    if (this.state.status !== 'available' && this.state.status !== 'error') {
+      await this.checkForUpdates();
+    }
+    if (!this.state.downloadUrl && !this.state.downloadApiUrl) {
+      throw new Error('Nenhuma atualização disponível para baixar.');
+    }
+
+    const useApiAsset = Boolean(this.config.githubToken && this.state.downloadApiUrl);
+    const targetUrl = useApiAsset ? this.state.downloadApiUrl : this.state.downloadUrl;
+    const headers = useApiAsset ? this.getApiHeaders({ Accept: 'application/octet-stream' }) : {};
+
+    if (!fs.existsSync(this.updatesDir)) fs.mkdirSync(this.updatesDir, { recursive: true });
+    const safeName = path.basename(this.state.assetName || `CentralZap24h-Setup-${this.state.latestVersion}.exe`).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const finalPath = path.join(this.updatesDir, safeName);
+    const partPath = `${finalPath}.part`;
+
+    this.patchState({
+      status: 'downloading',
+      downloadedBytes: 0,
+      totalBytes: this.state.assetSize || 0,
+      progress: 0,
+      error: '',
+    });
+
+    this.activeDownload = (async () => {
+      try {
+        const res = await requestWithRedirects(targetUrl, headers);
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          throw new Error(`Falha ao baixar instalador (HTTP ${res.statusCode}).`);
+        }
+        const total = Number(res.headers['content-length'] || this.state.assetSize || 0);
+        const hash = crypto.createHash('sha256');
+        const ws = fs.createWriteStream(partPath);
+
+        let downloaded = 0;
+        let lastEmit = 0;
+
+        await new Promise((resolve, reject) => {
+          res.on('data', (chunk) => {
+            downloaded += chunk.length;
+            hash.update(chunk);
+            const now = Date.now();
+            if (now - lastEmit >= 250 || (total > 0 && downloaded >= total)) {
+              lastEmit = now;
+              const pct = total > 0 ? Math.min(99, Math.round((downloaded / total) * 100)) : 0;
+              this.patchState({ downloadedBytes: downloaded, totalBytes: total, progress: pct });
+            }
+          });
+          res.on('error', (err) => {
+            ws.destroy();
+            reject(err);
+          });
+          ws.on('error', reject);
+          ws.on('finish', resolve);
+          res.pipe(ws);
+        });
+
+        this.patchState({ status: 'verifying', downloadedBytes: downloaded, totalBytes: total || downloaded, progress: 100 });
+
+        // Verify PE/MZ executable signature
+        const fd = fs.openSync(partPath, 'r');
+        const magic = Buffer.alloc(2);
+        fs.readSync(fd, magic, 0, 2, 0);
+        fs.closeSync(fd);
+        if (magic[0] !== 0x4d || magic[1] !== 0x5a) {
+          throw new Error('O arquivo baixado não é um instalador Windows válido (.exe).');
+        }
+
+        const actualSha256 = hash.digest('hex').toLowerCase();
+        if (this.state.expectedSha256 && actualSha256 !== this.state.expectedSha256) {
+          throw new Error('Verificação de integridade SHA-256 falhou! Download descartado por segurança.');
+        }
+
+        if (fs.existsSync(finalPath)) fs.unlinkSync(finalPath);
+        fs.renameSync(partPath, finalPath);
+
+        this.patchState({
+          status: 'ready',
+          downloadedFile: finalPath,
+          downloadedBytes: downloaded,
+          totalBytes: total || downloaded,
+          progress: 100,
+          error: '',
+        });
+        return this.getPublicState();
+      } catch (err) {
+        try {
+          if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+        } catch {}
+        this.patchState({
+          status: 'error',
+          progress: 0,
+          error: err?.message || 'Falha no download da atualização.',
+        });
+        throw err;
+      } finally {
+        this.activeDownload = null;
+      }
+    })();
+
+    return this.activeDownload;
+  }
+
+  installUpdateAndRestart({ onBeforeExit = null } = {}) {
+    if (this.state.status !== 'ready' || !this.state.downloadedFile || !fs.existsSync(this.state.downloadedFile)) {
+      throw new Error('Baixe a atualização primeiro antes de instalar.');
+    }
+
+    const setupExe = path.resolve(this.state.downloadedFile);
+    const updatesRoot = path.resolve(this.updatesDir);
+    if (!setupExe.startsWith(updatesRoot + path.sep)) {
+      throw new Error('Caminho do instalador inválido.');
+    }
+
+    const installDir = path.resolve(process.env.WPP_INSTALL_DIR || path.join(__dirname, '..', '..')).replace(/[\\/]+$/, '');
+    const launcherPid = Number(process.env.WPP_LAUNCHER_PID || 0);
+    const nodePid = process.pid;
+
+    this.patchState({ status: 'installing', error: '' });
+
+    // Self-cleaning PowerShell updater script that waits for graceful exit, runs NSIS /S preserving data\, and ensures relaunch
+    const scriptPath = path.join(this.updatesDir, 'apply-update.ps1');
+    const escPs = (s) => String(s).replace(/'/g, "''");
+    const psScript = `$ErrorActionPreference = 'SilentlyContinue'
+$setupExe = '${escPs(setupExe)}'
+$installDir = '${escPs(installDir)}'
+$launcherPid = ${launcherPid}
+$nodePid = ${nodePid}
+
+# 1. Wait up to 12s for CentralZap24h.exe and node.exe to shut down cleanly
+for ($i = 0; $i -lt 24; $i++) {
+  $lAlive = ($launcherPid -gt 0) -and (Get-Process -Id $launcherPid -ErrorAction SilentlyContinue)
+  $nAlive = Get-Process -Id $nodePid -ErrorAction SilentlyContinue
+  if (-not $lAlive -and -not $nAlive) { break }
+  Start-Sleep -Milliseconds 500
+}
+if ($launcherPid -gt 0) { Stop-Process -Id $launcherPid -Force -ErrorAction SilentlyContinue }
+Stop-Process -Id $nodePid -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 800
+
+# 2. Run NSIS installer silently into exact existing install folder (data\\ is 100% preserved!)
+# Note: NSIS requires /D=path to be the LAST argument, unquoted, with no trailing backslash.
+$cmdLine = "/S /D=$installDir"
+$proc = Start-Process -FilePath $setupExe -ArgumentList $cmdLine -PassThru -Wait
+
+# 3. Ensure CentralZap24h.exe is running after update
+Start-Sleep -Seconds 2
+$exePath = Join-Path $installDir 'CentralZap24h.exe'
+$running = Get-Process -Name 'CentralZap24h' -ErrorAction SilentlyContinue
+if (-not $running -and (Test-Path $exePath)) {
+  Start-Process 'explorer.exe' -ArgumentList ('"' + $exePath + '"')
+}
+
+# 4. Clean up downloaded installer and this helper script
+Start-Sleep -Seconds 2
+Remove-Item -LiteralPath $setupExe -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+`;
+    fs.writeFileSync(scriptPath, psScript, 'utf8');
+
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
+      { detached: true, stdio: 'ignore', windowsHide: true }
+    );
+    child.unref();
+
+    if (typeof onBeforeExit === 'function') {
+      setTimeout(() => onBeforeExit(), 300);
+    }
+
+    return { ok: true, installing: true, version: this.state.latestVersion };
+  }
+
+  startBackgroundChecks() {
+    if (process.env.NODE_ENV === 'test') return;
+    setTimeout(() => {
+      if (this.config.autoCheck && this.config.githubRepo) {
+        this.checkForUpdates({ silent: true }).catch(() => {});
+      }
+    }, 30 * 1000);
+    setInterval(() => {
+      if (this.config.autoCheck && this.config.githubRepo) {
+        this.checkForUpdates({ silent: true }).catch(() => {});
+      }
+    }, 6 * 60 * 60 * 1000);
+  }
+}
+
+module.exports = {
+  AutoUpdater,
+  CURRENT_VERSION,
+  compareSemver,
+  normalizeVersion,
+  isValidGithubRepo,
+  isAllowedUpdateUrl,
+};

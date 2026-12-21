@@ -1,0 +1,1766 @@
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const db = require('./db');
+const auth = require('./auth');
+const { validateWebhookUrl } = require('./urlGuard');
+const { WppManager, MEDIA_DIR, AVATARS_DIR, normalizeRecipient } = require('./wppManager');
+const { showWindowsToast } = require('./winNotify');
+const { AutoUpdater, CURRENT_VERSION } = require('./updater');
+
+const PORT = Number(process.env.PORT || 3456);
+const HOST = process.env.HOST || '127.0.0.1';
+const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+const NODE_ENV = process.env.NODE_ENV || 'development';
+const INTERNAL_TOKEN = process.env.WPP_INTERNAL_TOKEN || crypto.randomBytes(24).toString('hex');
+
+const sseClients = new Set(); // { res, user }
+const trayClients = new Set();
+let uiFocused = false;
+let desktopNotificationsEnabled = true;
+
+// --- Security helpers ---
+function getRequestIp(req) {
+  const remote = req.socket?.remoteAddress || '';
+  if (remote === '::1' || remote === '::ffff:127.0.0.1' || remote === '127.0.0.1') return remote;
+  // Only trust X-Forwarded-For when explicitly configured behind a proxy
+  if (process.env.TRUST_PROXY === '1') {
+    const xf = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (xf) return xf;
+  }
+  return remote;
+}
+
+function isLoopbackIp(ip) {
+  return ip === '::1' || ip === '127.0.0.1' || ip === '::ffff:127.0.0.1' || ip.startsWith('::ffff:127.');
+}
+
+function setSecurityHeaders(res, { api = false } = {}) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  // CSP: allow self + inline styles/scripts already used by the panel; images/media from self + data/blob for previews
+  res.setHeader('Content-Security-Policy', [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "media-src 'self' blob:",
+    "font-src 'self' data:",
+    "connect-src 'self'",
+    "frame-ancestors 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+  ].join('; '));
+  if (api) res.setHeader('Cache-Control', 'no-store');
+}
+
+// --- Simple in-memory rate limit (per IP) ---
+const rateBuckets = new Map();
+function rateLimit(req, { windowMs, max, key = '' }) {
+  const ip = getRequestIp(req) || 'unknown';
+  const now = Date.now();
+  const bucketKey = `${key}:${ip}`;
+  let b = rateBuckets.get(bucketKey);
+  if (!b || now - b.start > windowMs) {
+    b = { start: now, count: 0 };
+    rateBuckets.set(bucketKey, b);
+  }
+  b.count += 1;
+  // lazy cleanup
+  if (rateBuckets.size > 5000) {
+    for (const [k, v] of rateBuckets) if (now - v.start > windowMs) rateBuckets.delete(k);
+  }
+  return b.count <= max;
+}
+
+function requireRateLimit(req, res, opts) {
+  if (rateLimit(req, opts)) return true;
+  sendJson(res, 429, { error: 'Muitas tentativas. Aguarde um momento e tente novamente.' });
+  return false;
+}
+
+// --- Auth (Bearer token) ---
+function parseCookies(req) {
+  const raw = String(req.headers['cookie'] || '');
+  const out = {};
+  raw.split(';').forEach((part) => {
+    const idx = part.indexOf('=');
+    if (idx < 0) return;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v || '');
+  });
+  return out;
+}
+
+function getBearerToken(req) {
+  const h = String(req.headers['authorization'] || '');
+  if (h.toLowerCase().startsWith('bearer ')) return h.slice(7).trim();
+  return '';
+}
+
+function getAuthUser(req, { allowQueryToken = false, allowCookie = true } = {}) {
+  let token = getBearerToken(req);
+  if (!token && allowCookie) {
+    const cookies = parseCookies(req);
+    if (cookies.wpp_token) token = cookies.wpp_token;
+  }
+  if (!token && allowQueryToken) {
+    try {
+      const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+      token = String(url.searchParams.get('token') || '');
+    } catch {}
+  }
+  const payload = auth.verifyToken(token);
+  if (!payload || !payload.userId) return null;
+  const user = db.getUserById(payload.userId);
+  if (!user || !user.active) return null;
+  return { ...user, tokenPayload: payload };
+}
+
+function setAuthCookie(res, token) {
+  const secure = process.env.COOKIE_SECURE === '1' ? '; Secure' : '';
+  const ttlHours = process.env.WPP_TOKEN_TTL_HOURS !== undefined ? Number(process.env.WPP_TOKEN_TTL_HOURS) : 0;
+  // Default: 365 days persistent session (never drops during 24h shifts; slides on /api/auth/me)
+  const maxAge = ttlHours > 0 ? Math.round(ttlHours * 60 * 60) : 365 * 24 * 60 * 60;
+  res.setHeader('Set-Cookie', `wpp_token=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure}`);
+}
+
+function clearAuthCookie(res) {
+  res.setHeader('Set-Cookie', 'wpp_token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
+}
+
+function requireAuth(req, res, { allowQueryToken = false, allowCookie = true, roles = null } = {}) {
+  const user = getAuthUser(req, { allowQueryToken, allowCookie });
+  if (!user) {
+    sendJson(res, 401, { error: 'Não autenticado. Faça login para continuar.' });
+    return null;
+  }
+  if (roles && !roles.includes(user.role)) {
+    sendJson(res, 403, { error: 'Sem permissão para esta ação.' });
+    return null;
+  }
+  return user;
+}
+
+function hasValidInternalToken(req) {
+  if (!isLoopbackIp(getRequestIp(req))) return false;
+  const provided = String(req.headers['x-internal-token'] || '');
+  if (!provided || !INTERNAL_TOKEN) return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(INTERNAL_TOKEN);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function safeErrorMessage(err) {
+  const msg = err && err.message ? String(err.message) : 'Erro interno.';
+  // Do not leak stack/paths; keep known operational messages
+  if (msg.length < 200 && !msg.includes('\\') && !msg.includes('/') && !msg.includes('node:')) return msg;
+  return 'Erro interno ao processar a solicitação.';
+}
+
+function csvCell(val) {
+  let s = String(val == null ? '' : val).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  // Prevent CSV formula injection in Excel/LibreOffice
+  if (/^[=+\-@\t]/.test(s)) s = `'${s}`;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+function formatAuditActionLabel(action) {
+  const map = {
+    message_delete_everyone: 'Apagou mensagem (para todos)',
+    message_delete_me: 'Apagou mensagem (para mim)',
+    message_revoked_remote: 'Mensagem apagada no WhatsApp',
+    user_create: 'Criou usuário',
+    user_update: 'Editou usuário / privilégios',
+    user_delete: 'Excluiu usuário',
+    password_change: 'Alterou senha',
+    session_delete: 'Excluiu conta WhatsApp',
+    session_logout: 'Deslogou conta WhatsApp',
+    pin_create: 'Salvou balão de plantão',
+    pin_append: 'Adicionou ao balão de plantão',
+    pin_resolve: 'Concluiu balão de plantão',
+    pin_reopen: 'Reabriu balão de plantão',
+    pin_delete: 'Removeu balão de plantão',
+    system_update: 'Atualizou o sistema',
+  };
+  return map[action] || action || 'Evento';
+}
+
+function notifyUserPermissionsChanged(updatedUser, { deleted = false } = {}) {
+  if (!updatedUser?.id) return;
+  for (const entry of sseClients) {
+    if (entry.userId !== updatedUser.id) continue;
+    try {
+      if (deleted || !updatedUser.active) {
+        entry.res.write(`event: permissions-updated\ndata: ${JSON.stringify({ revoked: true })}\n\n`);
+        entry.res.end();
+        sseClients.delete(entry);
+      } else {
+        entry.role = updatedUser.role;
+        entry.canViewAudit = db.hasPermission(updatedUser, 'can_view_audit');
+        entry.res.write(`event: permissions-updated\ndata: ${JSON.stringify({ user: updatedUser })}\n\n`);
+      }
+    } catch {
+      sseClients.delete(entry);
+    }
+  }
+}
+
+function broadcast(eventName, payload) {
+  for (const entry of sseClients) {
+    try {
+      const canAudit = entry.role === 'admin' || Boolean(entry.canViewAudit);
+      // Real-time audit alerts must NEVER leak to users without audit permission
+      if (eventName === 'audit-alert' && !canAudit) continue;
+
+      let outPayload = payload;
+      if (!canAudit && eventName === 'message-deleted' && payload) {
+        outPayload = {
+          wa_id: payload.wa_id,
+          ticket_id: payload.ticket_id,
+          message: payload.message ? db.sanitizeMessageForRole(payload.message, false) : null,
+        };
+      } else if (!canAudit && eventName === 'message' && payload?.message) {
+        outPayload = {
+          ...payload,
+          message: db.sanitizeMessageForRole(payload.message, false),
+        };
+      }
+
+      entry.res.write(`event: ${eventName}\ndata: ${JSON.stringify(outPayload)}\n\n`);
+    } catch {
+      sseClients.delete(entry);
+    }
+  }
+  // Fire native Windows 10/11 Toast whenever the window is minimized, unfocused, or closed
+  if (eventName === 'message' && payload?.message && !payload.message.from_me) {
+    const windowIsAway = sseClients.size === 0 || !uiFocused;
+    if (desktopNotificationsEnabled && windowIsAway) {
+      const t = payload.ticket || {};
+      const m = payload.message || {};
+      const isEmerg = t.priority === 'emergency' && t.status !== 'resolved';
+      const sender = t.contact_name || t.contact_phone || 'Nova mensagem';
+      const phoneLabel = t.session_label || t.session_name || '';
+      const imagePath = t.avatar_url ? path.join(AVATARS_DIR, path.basename(t.avatar_url)) : '';
+      showWindowsToast({
+        title: `${isEmerg ? '🚨 ' : ''}${sender}`,
+        subtitle: phoneLabel ? `CentralZap 24h • ${phoneLabel}` : 'CentralZap 24h',
+        body: m.body === '[call_log]' ? '📞 Chamada de voz/vídeo' : m.body || '[Nova mensagem]',
+        imagePath,
+        url: `http://127.0.0.1:${PORT}`,
+        ticketId: t.id || '',
+        dataDir: db.DATA_DIR,
+        internalToken: INTERNAL_TOKEN,
+      });
+    }
+  }
+}
+
+setInterval(() => {
+  for (const entry of sseClients) {
+    try { entry.res.write(': keep-alive\n\n'); } catch { sseClients.delete(entry); }
+  }
+  for (const res of trayClients) {
+    try { res.write(': keep-alive\n\n'); } catch { trayClients.delete(res); }
+  }
+}, 20000);
+
+const wpp = new WppManager(broadcast);
+const updater = new AutoUpdater({
+  dataDir: db.DATA_DIR,
+  onStatusChange: (status) => broadcast('update-status', status),
+});
+
+function broadcastTrayEvent(eventName, payload = {}) {
+  for (const res of trayClients) {
+    try {
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+    } catch {
+      trayClients.delete(res);
+    }
+  }
+}
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function readJsonBody(req, maxBytes = 30 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Arquivo/payload muito grande (limite 30MB).'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!chunks.length) return resolve({});
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        reject(new Error('JSON inválido.'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+// Optional env-driven admin bootstrap for headless/automated deploys.
+// On desktop installs without env vars, the GUI shows the Guided First-Access Setup screen.
+function ensureBootstrapAdmin() {
+  if (db.listUsers().length > 0) return;
+  const password = String(process.env.WPP_ADMIN_PASSWORD || '').trim();
+  if (!password) {
+    console.log('[CentralZap] Primeiro acesso: nenhum usuário cadastrado. Abra o painel para criar a conta administrador.');
+    return;
+  }
+  const email = String(process.env.WPP_ADMIN_EMAIL || 'admin@centralzap.local').trim().toLowerCase();
+  const name = String(process.env.WPP_ADMIN_NAME || 'Administrador').trim() || 'Administrador';
+  db.createUser({ name, email, password, role: 'admin', condo_id: null });
+  console.log(`[CentralZap] Usuário admin criado a partir do ambiente (${email}).`);
+}
+
+ensureBootstrapAdmin();
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ogg': 'audio/ogg',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.webm': 'audio/webm',
+  '.mp4': 'video/mp4',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const pathname = url.pathname;
+  const isApi = pathname.startsWith('/api/');
+  setSecurityHeaders(res, { api: isApi });
+
+  try {
+    // --- Public (no auth) ---
+    if (req.method === 'GET' && pathname === '/api/health') {
+      return sendJson(res, 200, { ok: true, version: CURRENT_VERSION, pid: process.pid, port: Number(PORT) });
+    }
+
+    if (req.method === 'GET' && pathname === '/api/auth/status') {
+      return sendJson(res, 200, { needsSetup: db.listUsers().length === 0 });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/auth/setup') {
+      if (!requireRateLimit(req, res, { windowMs: 15 * 60 * 1000, max: 10, key: 'setup' })) return;
+      if (db.listUsers().length > 0) {
+        return sendJson(res, 403, { error: 'A configuração inicial já foi concluída. Faça login normalmente.' });
+      }
+      const body = await readJsonBody(req, 20 * 1024);
+      const name = String(body.name || '').trim().slice(0, 80);
+      const login = db.normalizeLogin(body.username || body.email);
+      const password = String(body.password || '');
+      if (!name || !login || !password) return sendJson(res, 400, { error: 'Informe nome, usuário e senha.' });
+      if (!db.isValidLogin(login)) {
+        return sendJson(res, 400, { error: 'Usuário inválido (3 a 60 caracteres: letras, números, ponto, traço ou _).' });
+      }
+      if (password.length < 8) return sendJson(res, 400, { error: 'A senha deve ter pelo menos 8 caracteres.' });
+      const user = db.createUser({ name, username: login, password, role: 'admin', condo_id: null });
+      const token = auth.signToken({ userId: user.id, role: user.role });
+      setAuthCookie(res, token);
+      return sendJson(res, 201, { user });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/auth/login') {
+      if (!requireRateLimit(req, res, { windowMs: 15 * 60 * 1000, max: 20, key: 'login' })) return;
+      const body = await readJsonBody(req, 20 * 1024);
+      const login = db.normalizeLogin(body.username || body.email);
+      const password = String(body.password || '');
+      if (!login || !password) return sendJson(res, 400, { error: 'Informe usuário e senha.' });
+      const user = db.getUserByLogin(login);
+      if (!user || !user.active || !auth.verifyPassword(password, user.password_hash)) {
+        return sendJson(res, 401, { error: 'Usuário ou senha inválidos.' });
+      }
+      // Seamlessly upgrade legacy PBKDF2 hashes to scrypt on login
+      if (!String(user.password_hash || '').startsWith('scrypt:')) {
+        try {
+          db.updateUserPassword(user.id, password);
+        } catch {}
+      }
+      const token = auth.signToken({ userId: user.id, role: user.role });
+      setAuthCookie(res, token);
+      return sendJson(res, 200, { user: db.getUserById(user.id) });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/auth/logout') {
+      clearAuthCookie(res);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // --- Internal desktop app hooks (CentralZap24h.exe / WppToast.exe over loopback with per-run secret) ---
+    if (req.method === 'POST' && pathname === '/api/system/shutdown' && hasValidInternalToken(req)) {
+      sendJson(res, 200, { ok: true });
+      setTimeout(() => shutdown(), 150);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/ui-open-ticket' && hasValidInternalToken(req)) {
+      const body = await readJsonBody(req, 8 * 1024);
+      const ticketId = Number(body.ticketId || 0);
+      if (ticketId) broadcast('open-ticket', { ticketId });
+      return sendJson(res, 200, { ok: true, ticketId });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/ui-open-update' && hasValidInternalToken(req)) {
+      broadcast('open-update-modal', { check: true });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (req.method === 'GET' && pathname === '/api/events' && url.searchParams.get('source') === 'tray' && hasValidInternalToken(req)) {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.flushHeaders?.();
+      trayClients.add(res);
+      res.write(': tray-connected\n\n');
+      req.on('close', () => trayClients.delete(res));
+      return;
+    }
+
+    // --- Protected static-like resources (media/avatars) ---
+    if (req.method === 'GET' && (pathname.startsWith('/media/') || pathname.startsWith('/avatars/'))) {
+      const mediaUser = requireAuth(req, res, { allowQueryToken: true, allowCookie: true });
+      if (!mediaUser) return;
+      const isAvatar = pathname.startsWith('/avatars/');
+      const baseDir = isAvatar ? AVATARS_DIR : MEDIA_DIR;
+      const safeFile = path.basename(pathname);
+      if (!isAvatar && !db.hasPermission(mediaUser, 'can_view_audit')) {
+        const deletedRow = db.db
+          .prepare('SELECT deleted FROM messages WHERE media_url = ? ORDER BY deleted ASC LIMIT 1')
+          .get(`/media/${safeFile}`);
+        if (deletedRow && deletedRow.deleted) {
+          return sendJson(res, 403, { error: 'Mídia restrita à auditoria de supervisores.' });
+        }
+      }
+      const fullPath = path.join(baseDir, safeFile);
+      if (!fs.existsSync(fullPath)) {
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+        return res.end(JSON.stringify({ error: 'Arquivo não encontrado.' }));
+      }
+      const ext = path.extname(fullPath).toLowerCase();
+      res.writeHead(200, {
+        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+        'Cache-Control': 'private, max-age=86400, immutable',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      fs.createReadStream(fullPath).pipe(res);
+      return;
+    }
+
+    // --- Protected API routes ---
+    if (pathname.startsWith('/api/')) {
+      // Allow token via query ONLY for SSE (EventSource can't send Authorization header)
+      const allowQueryToken = req.method === 'GET' && pathname === '/api/events';
+      const currentUser = requireAuth(req, res, { allowQueryToken, allowCookie: true });
+      if (!currentUser) return;
+
+      if (req.method === 'POST' && pathname === '/api/system/shutdown') {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas administradores.' });
+        if (!isLoopbackIp(getRequestIp(req))) return sendJson(res, 403, { error: 'Shutdown permitido apenas localmente.' });
+        sendJson(res, 200, { ok: true });
+        setTimeout(() => shutdown(), 150);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/ui-state') {
+        const body = await readJsonBody(req, 8 * 1024);
+        uiFocused = Boolean(body.focused);
+        if (body.desktopNotifications !== undefined) {
+          desktopNotificationsEnabled = Boolean(body.desktopNotifications);
+        }
+        return sendJson(res, 200, { ok: true, uiFocused, desktopNotificationsEnabled });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/ui-open-ticket') {
+        const body = await readJsonBody(req, 8 * 1024);
+        const ticketId = Number(body.ticketId || 0);
+        if (ticketId) broadcast('open-ticket', { ticketId });
+        return sendJson(res, 200, { ok: true, ticketId });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/test-notify') {
+        showWindowsToast({
+          title: 'CentralZap 24h',
+          subtitle: 'CentralZap 24h • Balão Desktop Ativo',
+          body: 'Quando a janela estiver minimizada, novas mensagens vão aparecer assim aqui no canto!',
+          url: `http://127.0.0.1:${PORT}`,
+          dataDir: db.DATA_DIR,
+          internalToken: INTERNAL_TOKEN,
+          force: true,
+        });
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/auth/me') {
+        const fresh = db.getUserById(currentUser.id);
+        // Refresh cookie silently so persistent sessions stay active indefinitely
+        if (fresh) setAuthCookie(res, auth.signToken({ userId: fresh.id, role: fresh.role }));
+        return sendJson(res, 200, { user: fresh });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/auth/change-password') {
+        if (!requireRateLimit(req, res, { windowMs: 15 * 60 * 1000, max: 10, key: 'change-pass' })) return;
+        const body = await readJsonBody(req, 20 * 1024);
+        const curPass = String(body.currentPassword || '');
+        const newPass = String(body.newPassword || '');
+        if (!curPass || !newPass) return sendJson(res, 400, { error: 'Informe a senha atual e a nova senha.' });
+        if (newPass.length < 8) return sendJson(res, 400, { error: 'A nova senha deve ter pelo menos 8 caracteres.' });
+        const fullUser = db.getUserByIdWithHash(currentUser.id);
+        if (!fullUser || !auth.verifyPassword(curPass, fullUser.password_hash)) {
+          return sendJson(res, 400, { error: 'Senha atual incorreta. Sua senha não foi alterada.' });
+        }
+        const updatedUser = db.updateUserPassword(currentUser.id, newPass);
+        const freshToken = auth.signToken({ userId: updatedUser.id, role: updatedUser.role });
+        setAuthCookie(res, freshToken);
+        db.createAuditLog({
+          action: 'password_change',
+          actor_user_id: currentUser.id,
+          actor_name: currentUser.name,
+          actor_email: currentUser.email,
+          actor_role: currentUser.role,
+          original_body: `Alterou a própria senha de acesso (${currentUser.email})`,
+        });
+        return sendJson(res, 200, { ok: true, user: updatedUser });
+      }
+
+      // SSE Stream (browser UI)
+      if (req.method === 'GET' && pathname === '/api/events') {
+        const isTray = url.searchParams.get('source') === 'tray';
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.flushHeaders?.();
+        if (isTray) {
+          trayClients.add(res);
+          res.write(': tray-connected\n\n');
+          req.on('close', () => trayClients.delete(res));
+          return;
+        }
+        const entry = {
+          res,
+          userId: currentUser.id,
+          role: currentUser.role,
+          canViewAudit: db.hasPermission(currentUser, 'can_view_audit'),
+        };
+        sseClients.add(entry);
+        res.write(
+          `event: sessions\ndata: ${JSON.stringify({
+            sessions: wpp.listSessions(),
+            savedSessions: wpp.listSavedSessions(),
+            sessionConfigs: db.listSessionConfigs(),
+          })}\n\n`
+        );
+        req.on('close', () => {
+          sseClients.delete(entry);
+          if (sseClients.size === 0) uiFocused = false;
+        });
+        return;
+      }
+
+      // Bootstrap metadata
+      if (req.method === 'GET' && pathname === '/api/bootstrap') {
+        const isAdmin = currentUser.role === 'admin';
+        const canAudit = db.hasPermission(currentUser, 'can_view_audit');
+        const canReplies = db.hasPermission(currentUser, 'can_manage_replies');
+        const auditDeletions24h = canAudit ? Number(db.listAuditLogs({ days: 1, limit: 10 }).stats?.deletions_24h || 0) : 0;
+        return sendJson(res, 200, {
+          user: db.getUserById(currentUser.id),
+          sessions: wpp.listSessions(),
+          savedSessions: wpp.listSavedSessions(),
+          sessionConfigs: db.listSessionConfigs(),
+          users: isAdmin ? db.listUsers() : [],
+          condos: db.listCondos(),
+          tags: db.listTags(),
+          boardStages: db.listBoardStages(),
+          quickReplies: db.listQuickReplies(),
+          autoRules: canReplies ? db.listAutoRules() : [],
+          webhooks: isAdmin ? db.listWebhooks() : [],
+          auditDeletions24h,
+          pinnedNotes: db.listPinnedNotes({ status: 'open', limit: 100 }),
+          updateState: updater.getPublicState(),
+        });
+      }
+
+      // Sessions (Celulares / Linhas da Portaria)
+      if (req.method === 'GET' && pathname === '/api/sessions') {
+        return sendJson(res, 200, {
+          sessions: wpp.listSessions(),
+          savedSessions: wpp.listSavedSessions(),
+          sessionConfigs: db.listSessionConfigs(),
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/sessions') {
+        if (!db.hasPermission(currentUser, 'can_manage_sessions')) {
+          return sendJson(res, 403, { error: 'Seu perfil não tem permissão para gerenciar contas WhatsApp.' });
+        }
+        const body = await readJsonBody(req);
+        const session = await wpp.startSession(body.name, body);
+        return sendJson(res, 201, { session });
+      }
+
+      const sessionDeleteMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
+      if (req.method === 'DELETE' && sessionDeleteMatch) {
+        if (!db.hasPermission(currentUser, 'can_manage_sessions')) {
+          return sendJson(res, 403, { error: 'Seu perfil não tem permissão para excluir contas WhatsApp.' });
+        }
+        const sessionName = decodeURIComponent(sessionDeleteMatch[1]);
+        const cfg = db.getSessionConfig(sessionName);
+        const deleteHistory = url.searchParams.get('deleteHistory') !== 'false';
+        await wpp.deleteSession(sessionName, { deleteHistory });
+        db.createAuditLog({
+          action: 'session_delete',
+          actor_user_id: currentUser.id,
+          actor_name: currentUser.name,
+          actor_email: currentUser.email,
+          actor_role: currentUser.role,
+          session_name: sessionName,
+          session_label: cfg?.label || sessionName,
+          original_body: `Excluiu a conta "${cfg?.label || sessionName}" (histórico apagado: ${deleteHistory ? 'sim' : 'não'})`,
+        });
+        return sendJson(res, 200, { ok: true });
+      }
+
+      const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/([^/]+)$/);
+      if (sessionMatch) {
+        const sessionName = decodeURIComponent(sessionMatch[1]);
+        const action = sessionMatch[2];
+
+        if (req.method === 'POST' && action === 'config') {
+          if (!db.hasPermission(currentUser, 'can_manage_sessions')) {
+            return sendJson(res, 403, { error: 'Sem permissão para editar contas WhatsApp.' });
+          }
+          const body = await readJsonBody(req);
+          const cfg = db.upsertSessionConfig(sessionName, body);
+          wpp.broadcastSessions();
+          broadcast('tickets-refresh', { sessionName });
+          return sendJson(res, 200, { config: cfg });
+        }
+        if (req.method === 'POST' && action === 'close') {
+          if (!db.hasPermission(currentUser, 'can_manage_sessions')) {
+            return sendJson(res, 403, { error: 'Sem permissão para gerenciar contas WhatsApp.' });
+          }
+          await wpp.closeSession(sessionName);
+          return sendJson(res, 200, { ok: true });
+        }
+        if (req.method === 'POST' && action === 'logout') {
+          if (!db.hasPermission(currentUser, 'can_manage_sessions')) {
+            return sendJson(res, 403, { error: 'Sem permissão para desconectar contas WhatsApp.' });
+          }
+          const cfg = db.getSessionConfig(sessionName);
+          await wpp.logoutSession(sessionName);
+          db.createAuditLog({
+            action: 'session_logout',
+            actor_user_id: currentUser.id,
+            actor_name: currentUser.name,
+            actor_email: currentUser.email,
+            actor_role: currentUser.role,
+            session_name: sessionName,
+            session_label: cfg?.label || sessionName,
+            original_body: `Desconectou o WhatsApp da conta "${cfg?.label || sessionName}"`,
+          });
+          return sendJson(res, 200, { ok: true });
+        }
+        if (req.method === 'POST' && action === 'sync') {
+          const client = wpp.getClient(sessionName);
+          const stats = await wpp.syncInitialChats(sessionName, client);
+          return sendJson(res, 200, { ok: true, ...stats });
+        }
+        if (req.method === 'POST' && action === 'new-chat') {
+          if (!db.hasPermission(currentUser, 'can_start_chat')) {
+            return sendJson(res, 403, { error: 'Seu perfil não tem permissão para iniciar novas conversas.' });
+          }
+          const body = await readJsonBody(req);
+          const chatId = normalizeRecipient(body.phone);
+          if (!chatId) return sendJson(res, 400, { error: 'Informe um número válido com DDI+DDD.' });
+          const { ticket } = db.upsertTicketFromChat({
+            sessionName,
+            chatId,
+            contactName: body.name || chatId.split('@')[0],
+            isGroup: chatId.endsWith('@g.us'),
+            lastMessageText: '',
+            lastMessageAt: Date.now(),
+            isOutbound: true,
+          });
+          if (body.unit_info) {
+            db.updateTicket(ticket.id, { unit_info: body.unit_info });
+          }
+          if (body.message) {
+            await wpp.sendText(sessionName, chatId, body.message, null, 'operator', currentUser);
+          }
+          const fresh = db.getTicketById(ticket.id);
+          broadcast('ticket-update', fresh);
+          return sendJson(res, 201, { ticket: fresh });
+        }
+      }
+
+      // Synced WhatsApp Contacts
+      if (req.method === 'GET' && pathname === '/api/contacts') {
+        const contacts = db.listContacts({
+          sessionName: url.searchParams.get('session') || 'all',
+          search: url.searchParams.get('search') || '',
+          limit: Number(url.searchParams.get('limit') || 1500),
+        });
+        return sendJson(res, 200, { contacts });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/contacts/open') {
+        const body = await readJsonBody(req, 16 * 1024);
+        if (!body.sessionName || !body.chatId) {
+          return sendJson(res, 400, { error: 'Informe sessionName e chatId.' });
+        }
+        const ticket = db.ensureTicketForContact({
+          sessionName: String(body.sessionName),
+          chatId: String(body.chatId),
+          name: String(body.name || ''),
+          phone: String(body.phone || ''),
+        });
+        if (!ticket) return sendJson(res, 400, { error: 'Não foi possível abrir o contato.' });
+        broadcast('ticket-update', ticket);
+        return sendJson(res, 200, { ticket });
+      }
+
+      // Tickets (Chamados de Portaria)
+      if (req.method === 'GET' && pathname === '/api/tickets') {
+        const tickets = db.listTickets({
+          status: url.searchParams.get('status') || 'all',
+          sessionName: url.searchParams.get('session') || 'all',
+          condoId: url.searchParams.get('condoId') || null,
+          priority: url.searchParams.get('priority') || 'all',
+          search: url.searchParams.get('search') || '',
+        });
+        return sendJson(res, 200, { tickets });
+      }
+
+      const ticketMatch = pathname.match(/^\/api\/tickets\/(\d+)(?:\/([^/]+))?$/);
+      if (ticketMatch) {
+        const ticketId = Number(ticketMatch[1]);
+        const sub = ticketMatch[2] || '';
+        const ticket = db.getTicketById(ticketId);
+        if (!ticket) return sendJson(res, 404, { error: 'Chamado não encontrado.' });
+
+        if (req.method === 'PATCH' && !sub) {
+          const body = await readJsonBody(req);
+          const updated = db.updateTicket(ticketId, body);
+          broadcast('ticket-update', updated);
+          wpp.dispatchWebhooks('ticket_update', updated);
+          return sendJson(res, 200, { ticket: updated });
+        }
+
+        if (req.method === 'GET' && sub === 'messages') {
+          const sync = url.searchParams.get('sync') === 'true';
+          const canAudit = db.hasPermission(currentUser, 'can_view_audit');
+          let messages = db.listMessagesByTicket(ticketId, 80, canAudit);
+          wpp.subscribePresence(ticket).catch(() => {}); // lets us show "digitando…" for this contact
+          if (sync || messages.length === 0) {
+            // Wait only when explicitly syncing or chat has 0 cached messages (now fast because media hydrates async)
+            const synced = await wpp.syncTicketMessages(ticket, 25);
+            messages = synced.map((m) => db.sanitizeMessageForRole(m, canAudit));
+          } else if (messages.length < 5) {
+            // Return cached messages immediately and sync older messages in background
+            wpp.syncTicketMessages(ticket, 25).then(() => {
+              broadcast('messages-synced', { ticket_id: ticketId });
+            }).catch(() => {});
+          }
+          if (ticket.unread_count > 0) {
+            const updated = db.updateTicket(ticketId, { unread_count: 0 });
+            broadcast('ticket-update', updated);
+          }
+          return sendJson(res, 200, { messages });
+        }
+
+        if (req.method === 'POST' && sub === 'typing') {
+          wpp.sendTypingPulse(ticket.session_name, ticket.chat_id, 5000).catch(() => {});
+          return sendJson(res, 200, { ok: true });
+        }
+
+        if (req.method === 'POST' && sub === 'send-text') {
+          if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 60, key: 'send-text' })) return;
+          const body = await readJsonBody(req);
+          if (!body.message) return sendJson(res, 400, { error: 'Mensagem vazia.' });
+          if (ticket.status === 'waiting') {
+            const updated = db.updateTicket(ticketId, {
+              status: 'open',
+              assigned_user_id: ticket.assigned_user_id || currentUser.id,
+            });
+            broadcast('ticket-update', updated);
+          }
+          const sent = await wpp.sendText(ticket.session_name, ticket.chat_id, body.message, body.quotedWaId || null, 'operator', currentUser);
+          return sendJson(res, 200, { ok: true, waId: sent?.waId || null });
+        }
+
+        if (req.method === 'POST' && sub === 'send-file') {
+          if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 30, key: 'send-file' })) return;
+          const body = await readJsonBody(req);
+          if (!body.base64 || !body.filename) return sendJson(res, 400, { error: 'Arquivo inválido.' });
+          await wpp.sendFile(ticket.session_name, ticket.chat_id, body.base64, body.filename, body.caption || '', currentUser);
+          return sendJson(res, 200, { ok: true });
+        }
+
+        if (req.method === 'POST' && sub === 'send-audio') {
+          if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 30, key: 'send-audio' })) return;
+          const body = await readJsonBody(req);
+          if (!body.base64) return sendJson(res, 400, { error: 'Áudio inválido.' });
+          await wpp.sendPtt(ticket.session_name, ticket.chat_id, body.base64, body.filename || 'audio.ogg', currentUser);
+          return sendJson(res, 200, { ok: true });
+        }
+
+        if (req.method === 'POST' && sub === 'forward') {
+          if (!db.hasPermission(currentUser, 'can_forward_messages')) {
+            return sendJson(res, 403, { error: 'Seu perfil não tem permissão para encaminhar mensagens.' });
+          }
+          if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 30, key: 'forward' })) return;
+          const body = await readJsonBody(req);
+          const waIds = Array.isArray(body.waIds) ? body.waIds.filter(Boolean) : body.waId ? [body.waId] : [];
+          const targetIds = Array.isArray(body.targetTicketIds)
+            ? body.targetTicketIds.map(Number).filter(Boolean)
+            : body.targetTicketId
+              ? [Number(body.targetTicketId)]
+              : [];
+          const targetContacts = Array.isArray(body.targetContacts) ? body.targetContacts : [];
+          if (!waIds.length) return sendJson(res, 400, { error: 'Selecione ao menos uma mensagem.' });
+          if (!targetIds.length && !targetContacts.length) {
+            return sendJson(res, 400, { error: 'Selecione ao menos um destino.' });
+          }
+
+          // Deduplicate resolved target tickets across both existing tickets and synced contacts
+          const resolvedTargets = new Map();
+          for (const tid of targetIds) {
+            const target = db.getTicketById(tid);
+            if (target) resolvedTargets.set(target.id, target);
+          }
+          for (const c of targetContacts) {
+            if (!c?.sessionName || !c?.chatId) continue;
+            const target = db.ensureTicketForContact({
+              sessionName: String(c.sessionName),
+              chatId: String(c.chatId),
+              name: String(c.name || ''),
+              phone: String(c.phone || ''),
+            });
+            if (target) {
+              resolvedTargets.set(target.id, target);
+              broadcast('ticket-update', target);
+            }
+          }
+
+          const results = [];
+          for (const target of resolvedTargets.values()) {
+            const r = await wpp.forwardMessages(ticket.session_name, waIds, target, currentUser);
+            results.push({ targetTicketId: target.id, ...r });
+          }
+          return sendJson(res, 200, { ok: true, results });
+        }
+
+        if (req.method === 'POST' && sub === 'react') {
+          if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 60, key: 'react' })) return;
+          const body = await readJsonBody(req);
+          if (!body.waId) return sendJson(res, 400, { error: 'waId obrigatório.' });
+          await wpp.reactToMessage(ticket.session_name, body.waId, body.reaction || '');
+          return sendJson(res, 200, { ok: true });
+        }
+
+        if (req.method === 'POST' && sub === 'delete-msg') {
+          if (!db.hasPermission(currentUser, 'can_delete_messages')) {
+            return sendJson(res, 403, { error: 'Seu perfil não tem permissão para apagar mensagens.' });
+          }
+          if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 30, key: 'delete-msg' })) return;
+          const body = await readJsonBody(req);
+          if (!body.waId) return sendJson(res, 400, { error: 'waId obrigatório.' });
+          await wpp.deleteMessage(ticket.session_name, ticket.chat_id, body.waId, {
+            forEveryone: Boolean(body.forEveryone),
+            actor: currentUser,
+          });
+          return sendJson(res, 200, { ok: true });
+        }
+
+        if (req.method === 'POST' && sub === 'tags') {
+          const body = await readJsonBody(req);
+          const updated = db.setTicketTag(ticketId, Number(body.tagId), body.attach !== false);
+          broadcast('ticket-update', updated);
+          return sendJson(res, 200, { ticket: updated });
+        }
+
+        if (req.method === 'GET' && sub === 'notes') {
+          return sendJson(res, 200, { notes: db.listNotes(ticketId) });
+        }
+
+        if (req.method === 'POST' && sub === 'notes') {
+          const body = await readJsonBody(req);
+          if (!body.content) return sendJson(res, 400, { error: 'Nota vazia.' });
+          const note = db.createNote({ ticketId, userId: currentUser.id, content: body.content });
+          return sendJson(res, 201, { note });
+        }
+      }
+
+      // Users (Operadores / Supervisores — gerenciamento exclusivo de Supervisores)
+      if (req.method === 'GET' && pathname === '/api/users') {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas supervisores.' });
+        return sendJson(res, 200, { users: db.listUsers() });
+      }
+      if (req.method === 'POST' && pathname === '/api/users') {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas supervisores podem criar usuários.' });
+        const body = await readJsonBody(req);
+        const login = db.normalizeLogin(body.username || body.email);
+        if (!body.name || !login || !body.password) {
+          return sendJson(res, 400, { error: 'Nome, usuário e senha são obrigatórios.' });
+        }
+        if (String(body.password).length < 8) return sendJson(res, 400, { error: 'A senha deve ter pelo menos 8 caracteres.' });
+        if (!db.isValidLogin(login)) {
+          return sendJson(res, 400, { error: 'Usuário inválido (3 a 60 caracteres: letras, números, ponto, traço ou _).' });
+        }
+        if (db.getUserByLogin(login)) return sendJson(res, 400, { error: 'Este usuário já está cadastrado.' });
+        const user = db.createUser({
+          name: String(body.name).trim().slice(0, 80),
+          username: login,
+          password: String(body.password),
+          role: body.role === 'admin' ? 'admin' : 'operator',
+          condo_id: body.condo_id || null,
+          permissions: body.permissions || null,
+        });
+        db.createAuditLog({
+          action: 'user_create',
+          actor_user_id: currentUser.id,
+          actor_name: currentUser.name,
+          actor_email: currentUser.email,
+          actor_role: currentUser.role,
+          original_body: `Criou usuário "${user.name}" (${user.username}) com perfil ${user.role === 'admin' ? 'Supervisor' : 'Operador'}`,
+        });
+        return sendJson(res, 201, { user });
+      }
+      const userIdMatch = pathname.match(/^\/api\/users\/(\d+)$/);
+      if (req.method === 'PATCH' && userIdMatch) {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas supervisores podem editar privilégios.' });
+        const targetId = Number(userIdMatch[1]);
+        const existing = db.getUserById(targetId);
+        if (!existing) return sendJson(res, 404, { error: 'Usuário não encontrado.' });
+
+        const body = await readJsonBody(req, 30 * 1024);
+        if (targetId === currentUser.id) {
+          if (body.role !== undefined && body.role !== 'admin') {
+            return sendJson(res, 400, { error: 'Você não pode rebaixar o seu próprio perfil de Supervisor.' });
+          }
+          if (body.active === false) {
+            return sendJson(res, 400, { error: 'Você não pode desativar a sua própria conta.' });
+          }
+        }
+        try {
+          const updated = db.updateUser(targetId, {
+            name: body.name,
+            username: body.username !== undefined ? body.username : body.email,
+            role: body.role,
+            active: body.active,
+            permissions: body.permissions,
+            password: body.password,
+          });
+          const changes = [];
+          if (updated.role !== existing.role) {
+            changes.push(`perfil: ${existing.role === 'admin' ? 'Supervisor' : 'Operador'} → ${updated.role === 'admin' ? 'Supervisor' : 'Operador'}`);
+          }
+          if (updated.active !== existing.active) {
+            changes.push(`status: ${updated.active ? 'Ativo' : 'Suspenso'}`);
+          }
+          if (updated.name !== existing.name) changes.push(`nome: "${updated.name}"`);
+          if (body.password) changes.push('senha redefinida');
+          if (body.permissions && updated.role !== 'admin') {
+            const permDiff = db.PERMISSION_KEYS.filter((k) => Boolean(existing.permissions?.[k]) !== Boolean(updated.permissions?.[k]));
+            if (permDiff.length) changes.push(`privilégios ajustados (${permDiff.join(', ')})`);
+          }
+          db.createAuditLog({
+            action: 'user_update',
+            actor_user_id: currentUser.id,
+            actor_name: currentUser.name,
+            actor_email: currentUser.email,
+            actor_role: currentUser.role,
+            original_body: `Editou conta "${updated.name}" (${updated.email})${changes.length ? ': ' + changes.join(' • ') : ''}`,
+          });
+          notifyUserPermissionsChanged(updated);
+          return sendJson(res, 200, { user: updated });
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+      }
+      if (req.method === 'DELETE' && userIdMatch) {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas supervisores.' });
+        const targetId = Number(userIdMatch[1]);
+        if (targetId === currentUser.id) return sendJson(res, 400, { error: 'Você não pode excluir a si mesmo.' });
+        const targetUser = db.getUserById(targetId);
+        if (!targetUser) return sendJson(res, 404, { error: 'Usuário não encontrado.' });
+        try {
+          db.deleteUser(targetId);
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+        notifyUserPermissionsChanged(targetUser, { deleted: true });
+        db.createAuditLog({
+          action: 'user_delete',
+          actor_user_id: currentUser.id,
+          actor_name: currentUser.name,
+          actor_email: currentUser.email,
+          actor_role: currentUser.role,
+          original_body: `Excluiu usuário "${targetUser?.name || '#' + targetId}" (${targetUser?.email || ''})`,
+        });
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // Condos & Tags
+      if (req.method === 'POST' && pathname === '/api/condos') {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas administradores.' });
+        const body = await readJsonBody(req);
+        if (!body.name) return sendJson(res, 400, { error: 'Informe o nome do condomínio/posto.' });
+        return sendJson(res, 201, { condo: db.createCondo(body) });
+      }
+      if (req.method === 'POST' && pathname === '/api/tags') {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas administradores.' });
+        const body = await readJsonBody(req);
+        if (!body.name) return sendJson(res, 400, { error: 'Informe o nome da etiqueta.' });
+        return sendJson(res, 201, { tag: db.createTag(body) });
+      }
+
+      // Auto Rules (Mensagens Automáticas — exige can_manage_replies)
+      if (req.method === 'GET' && pathname === '/api/auto-rules') {
+        if (!db.hasPermission(currentUser, 'can_manage_replies')) {
+          return sendJson(res, 403, { error: 'Sem permissão para gerenciar respostas automáticas.' });
+        }
+        return sendJson(res, 200, { autoRules: db.listAutoRules() });
+      }
+      if (req.method === 'POST' && pathname === '/api/auto-rules') {
+        if (!db.hasPermission(currentUser, 'can_manage_replies')) {
+          return sendJson(res, 403, { error: 'Sem permissão para criar regras automáticas.' });
+        }
+        const body = await readJsonBody(req);
+        if (!body.name || !body.reply_text) {
+          return sendJson(res, 400, { error: 'Informe o nome da regra e o texto da resposta automática.' });
+        }
+        return sendJson(res, 201, { autoRule: db.createAutoRule(body) });
+      }
+      const ruleMatch = pathname.match(/^\/api\/auto-rules\/(\d+)$/);
+      if (ruleMatch) {
+        if (!db.hasPermission(currentUser, 'can_manage_replies')) {
+          return sendJson(res, 403, { error: 'Sem permissão para gerenciar regras automáticas.' });
+        }
+        const id = Number(ruleMatch[1]);
+        if (req.method === 'PATCH') {
+          const body = await readJsonBody(req);
+          return sendJson(res, 200, { autoRule: db.updateAutoRule(id, body) });
+        }
+        if (req.method === 'DELETE') {
+          db.deleteAutoRule(id);
+          return sendJson(res, 200, { ok: true });
+        }
+      }
+
+      // Quick replies
+      if (req.method === 'GET' && pathname === '/api/quick-replies') {
+        return sendJson(res, 200, { quickReplies: db.listQuickReplies() });
+      }
+      if (req.method === 'POST' && pathname === '/api/quick-replies') {
+        if (!db.hasPermission(currentUser, 'can_manage_replies')) {
+          return sendJson(res, 403, { error: 'Sem permissão para criar respostas rápidas.' });
+        }
+        const body = await readJsonBody(req);
+        if (!body.shortcut || !body.content) return sendJson(res, 400, { error: 'Informe atalho e texto.' });
+        return sendJson(res, 201, { quickReply: db.createQuickReply({ ...body, title: body.title || body.shortcut }) });
+      }
+      const qrDel = pathname.match(/^\/api\/quick-replies\/(\d+)$/);
+      if (req.method === 'DELETE' && qrDel) {
+        if (!db.hasPermission(currentUser, 'can_manage_replies')) {
+          return sendJson(res, 403, { error: 'Sem permissão para excluir respostas rápidas.' });
+        }
+        db.deleteQuickReply(Number(qrDel[1]));
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // Webhooks (admin only)
+      if (req.method === 'POST' && pathname === '/api/webhooks') {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas administradores.' });
+        const body = await readJsonBody(req);
+        if (!body.name || !body.url) return sendJson(res, 400, { error: 'Informe nome e URL.' });
+        const check = validateWebhookUrl(body.url);
+        if (!check.ok) return sendJson(res, 400, { error: check.error });
+        const events = String(body.events || 'message,ticket_update').slice(0, 200);
+        return sendJson(res, 201, { webhook: db.createWebhook({ name: String(body.name).slice(0, 80), url: check.url, events }) });
+      }
+      const whDel = pathname.match(/^\/api\/webhooks\/(\d+)$/);
+      if (req.method === 'DELETE' && whDel) {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas administradores.' });
+        db.deleteWebhook(Number(whDel[1]));
+        return sendJson(res, 200, { ok: true });
+      }
+
+      // Audit Logs (Supervisor ou Operador com permissão can_view_audit)
+      if (req.method === 'GET' && pathname === '/api/pins') {
+        const status = url.searchParams.get('status') || 'open';
+        const limit = Number(url.searchParams.get('limit') || 100);
+        return sendJson(res, 200, { pins: db.listPinnedNotes({ status, limit }) });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/pins') {
+        const body = await readJsonBody(req, 64 * 1024);
+        const primaryTicketId = body.ticketId ? Number(body.ticketId) : null;
+        const appendToPinId = body.appendToPinId ? Number(body.appendToPinId) : null;
+        const rawWaIds = Array.isArray(body.waIds)
+          ? body.waIds.map((x) => String(x || '').trim()).filter(Boolean)
+          : body.waId
+            ? [String(body.waId).trim()]
+            : [];
+        const uniqueWaIds = Array.from(new Set(rawWaIds)).slice(0, 50);
+        const note = String(body.note || '').trim().slice(0, 500);
+        const priority = body.priority || 'normal';
+        const groupMode = body.groupMode === 'separate' ? 'separate' : 'single';
+        const customTitle = String(body.contactName || '').trim().slice(0, 120);
+        const customPreview = String(body.messagePreview || '').trim().slice(0, 800);
+
+        const formatMsgPreview = (msg) => {
+          const fallbackMedia =
+            msg.type === 'ptt' || msg.type === 'audio' || String(msg.media_mime || '').startsWith('audio/')
+              ? '🎤 Áudio'
+              : msg.type === 'image' || String(msg.media_mime || '').startsWith('image/')
+                ? '📷 Foto'
+                : msg.type === 'video' || String(msg.media_mime || '').startsWith('video/')
+                  ? '🎥 Vídeo'
+                  : msg.media_filename
+                    ? `📄 ${msg.media_filename}`
+                    : '[Mensagem]';
+          return String(msg.body || '').trim() || fallbackMedia;
+        };
+
+        // Deduplicated list of selected ticket IDs (primaryTicketId first if provided)
+        const rawIds = [];
+        if (primaryTicketId) rawIds.push(primaryTicketId);
+        if (Array.isArray(body.ticketIds)) {
+          for (const id of body.ticketIds) {
+            const n = Number(id);
+            if (n > 0 && !rawIds.includes(n)) rawIds.push(n);
+          }
+        }
+        const selectedTicketIds = rawIds.slice(0, 30);
+
+        const resolvedTickets = [];
+        for (const tid of selectedTicketIds) {
+          const tk = db.getTicketById(tid);
+          if (!tk) continue;
+          const cfg = db.getSessionConfig(tk.session_name);
+          resolvedTickets.push({
+            ticket: tk,
+            session_name: tk.session_name || '',
+            session_label: cfg?.label || tk.session_label || tk.session_name || '',
+            contact_name: tk.contact_name || tk.contact_phone || 'Contato',
+            contact_phone: tk.contact_phone || '',
+            preview: String(tk.last_message_text || '').trim() || 'Conversa vinculada',
+          });
+        }
+
+        if (primaryTicketId && !resolvedTickets.some((x) => x.ticket.id === primaryTicketId)) {
+          return sendJson(res, 404, { error: 'Conversa não encontrada.' });
+        }
+
+        // Resolve 1 or more selected WhatsApp messages for primaryTicketId in exact chronological order
+        const primaryMsgs = [];
+        if (primaryTicketId && uniqueWaIds.length) {
+          for (const wid of uniqueWaIds) {
+            const msg = db.getMessageByWaId(wid);
+            if (!msg || msg.deleted) continue;
+            primaryMsgs.push(msg);
+          }
+          primaryMsgs.sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0));
+          if (!primaryMsgs.length) {
+            return sendJson(res, 400, { error: 'Nenhuma mensagem válida selecionada para fixar.' });
+          }
+        }
+        const firstMsg = primaryMsgs[0] || null;
+
+        // Build rich linked items list (preserving exact selected messages + contacts + any extra chats!)
+        const buildLinkedItems = () => {
+          const items = [];
+          for (const rt of resolvedTickets) {
+            if (primaryMsgs.length && rt.ticket.id === primaryTicketId) {
+              for (const msg of primaryMsgs) {
+                items.push({
+                  item_id: `msg:${msg.wa_id}`,
+                  ticket_id: rt.ticket.id,
+                  wa_id: msg.wa_id,
+                  session_name: rt.session_name,
+                  session_label: rt.session_label,
+                  contact_name: rt.contact_name,
+                  contact_phone: rt.contact_phone,
+                  message_type: msg.type || 'chat',
+                  preview: formatMsgPreview(msg),
+                  media_url: msg.media_url || null,
+                  media_mime: msg.media_mime || null,
+                  media_filename: msg.media_filename || null,
+                  timestamp: Number(msg.timestamp || 0),
+                  from_me: Boolean(msg.from_me),
+                  sender_name: String(msg.sender_name || ''),
+                  done: false,
+                });
+              }
+            } else {
+              items.push({
+                item_id: `tk:${rt.ticket.id}`,
+                ticket_id: rt.ticket.id,
+                wa_id: '',
+                session_name: rt.session_name,
+                session_label: rt.session_label,
+                contact_name: rt.contact_name,
+                contact_phone: rt.contact_phone,
+                message_type: 'chat',
+                preview: rt.preview,
+                media_url: null,
+                media_mime: null,
+                media_filename: null,
+                timestamp: Number(rt.ticket.last_message_at || 0),
+                from_me: false,
+                sender_name: '',
+                done: false,
+              });
+            }
+          }
+          return items;
+        };
+
+        // MODE 0: Append selected messages / conversations into an EXISTING open balloon!
+        if (appendToPinId) {
+          const targetPin = db.getPinnedNoteById(appendToPinId);
+          if (!targetPin) return sendJson(res, 404, { error: 'Balão de destino não encontrado.' });
+          const newItems = buildLinkedItems();
+          if (!newItems.length) {
+            return sendJson(res, 400, { error: 'Selecione ao menos uma mensagem ou conversa para adicionar ao balão.' });
+          }
+          const result = db.appendItemsToPin(appendToPinId, newItems, { note, priority, actor: currentUser });
+          broadcast('pin-updated', { pin: result.pin, updated: true });
+          db.createAuditLog({
+            action: 'pin_append',
+            actor_user_id: currentUser.id,
+            actor_name: currentUser.name,
+            actor_email: currentUser.email,
+            actor_role: currentUser.role,
+            session_name: newItems[0]?.session_name || targetPin.session_name,
+            session_label: newItems[0]?.session_label || targetPin.session_label,
+            ticket_id: newItems[0]?.ticket_id || targetPin.ticket_id,
+            contact_name: newItems[0]?.contact_name || targetPin.contact_name,
+            wa_id: newItems[0]?.wa_id || '',
+            original_body: `Adicionou ${result.addedCount} item(ns) de ${newItems[0]?.contact_name || 'conversa'} ao balão "${result.pin.contact_name}"${note ? ` — Obs: ${note}` : ''}`,
+          });
+          return sendJson(res, 200, {
+            pin: result.pin,
+            pins: [result.pin],
+            updated: true,
+            appended: true,
+            addedCount: result.addedCount,
+            count: 1,
+          });
+        }
+
+        // MODE A: Create 1 separate balloon per selected conversation
+        if (groupMode === 'separate' && resolvedTickets.length > 1) {
+          const createdPins = [];
+          for (const rt of resolvedTickets) {
+            const isPrimary = primaryMsgs.length > 0 && rt.ticket.id === primaryTicketId;
+            const rtMsgs = isPrimary ? primaryMsgs : [];
+            const previewText = rtMsgs.length
+              ? rtMsgs.length === 1
+                ? formatMsgPreview(rtMsgs[0])
+                : `${rtMsgs.length} mensagens: ${formatMsgPreview(rtMsgs[0])}`
+              : customPreview || rt.preview;
+            const linked = rtMsgs.length
+              ? rtMsgs.map((msg) => ({
+                  item_id: `msg:${msg.wa_id}`,
+                  ticket_id: rt.ticket.id,
+                  wa_id: msg.wa_id,
+                  session_name: rt.session_name,
+                  session_label: rt.session_label,
+                  contact_name: rt.contact_name,
+                  contact_phone: rt.contact_phone,
+                  message_type: msg.type || 'chat',
+                  preview: formatMsgPreview(msg),
+                  media_url: msg.media_url || null,
+                  media_mime: msg.media_mime || null,
+                  media_filename: msg.media_filename || null,
+                  timestamp: Number(msg.timestamp || 0),
+                  from_me: Boolean(msg.from_me),
+                  sender_name: String(msg.sender_name || ''),
+                  done: false,
+                }))
+              : [
+                  {
+                    item_id: `tk:${rt.ticket.id}`,
+                    ticket_id: rt.ticket.id,
+                    wa_id: '',
+                    session_name: rt.session_name,
+                    session_label: rt.session_label,
+                    contact_name: rt.contact_name,
+                    contact_phone: rt.contact_phone,
+                    message_type: 'chat',
+                    preview: previewText,
+                    done: false,
+                  },
+                ];
+            const { pin, updated } = db.createPinnedNote({
+              ticket_id: rt.ticket.id,
+              wa_id: rtMsgs.length === 1 ? rtMsgs[0].wa_id : '',
+              session_name: rt.session_name,
+              session_label: rt.session_label,
+              contact_name: rt.contact_name,
+              contact_phone: rt.contact_phone,
+              message_type: rtMsgs[0]?.type || 'chat',
+              message_preview: previewText,
+              media_url: rtMsgs.length === 1 ? rtMsgs[0].media_url || null : null,
+              media_mime: rtMsgs.length === 1 ? rtMsgs[0].media_mime || null : null,
+              media_filename: rtMsgs.length === 1 ? rtMsgs[0].media_filename || null : null,
+              note,
+              priority,
+              linked_tickets: linked,
+              actor: currentUser,
+            });
+            createdPins.push(pin);
+            broadcast('pin-updated', { pin, updated });
+            db.createAuditLog({
+              action: 'pin_create',
+              actor_user_id: currentUser.id,
+              actor_name: currentUser.name,
+              actor_email: currentUser.email,
+              actor_role: currentUser.role,
+              session_name: pin.session_name,
+              session_label: pin.session_label,
+              ticket_id: pin.ticket_id,
+              contact_name: pin.contact_name,
+              contact_phone: pin.contact_phone,
+              wa_id: pin.wa_id,
+              message_type: pin.message_type,
+              original_body: `${pin.message_preview}${pin.note ? ` — Obs: ${pin.note}` : ''}`,
+              original_media_url: pin.media_url,
+              original_media_mime: pin.media_mime,
+              original_media_filename: pin.media_filename,
+            });
+          }
+          return sendJson(res, 201, { pin: createdPins[0], pins: createdPins, count: createdPins.length });
+        }
+
+        // MODE B: Single balloon (0, 1, or N linked conversations / selected messages)
+        const linkedItems = buildLinkedItems();
+
+        let payload = {
+          ticket_id: null,
+          wa_id: '',
+          session_name: '',
+          session_label: '',
+          contact_name: customTitle || 'Recado de Plantão',
+          contact_phone: '',
+          message_type: 'note',
+          message_preview: customPreview,
+          media_url: null,
+          media_mime: null,
+          media_filename: null,
+          note,
+          priority,
+          linked_tickets: linkedItems,
+          actor: currentUser,
+        };
+
+        if (resolvedTickets.length === 1) {
+          const rt = resolvedTickets[0];
+          payload.ticket_id = rt.ticket.id;
+          payload.session_name = rt.session_name;
+          payload.session_label = rt.session_label;
+          payload.contact_name = customTitle || rt.contact_name;
+          payload.contact_phone = rt.contact_phone;
+          payload.message_type = firstMsg ? firstMsg.type || 'chat' : 'chat';
+          payload.wa_id = primaryMsgs.length === 1 ? firstMsg.wa_id : '';
+          payload.media_url = primaryMsgs.length === 1 ? firstMsg.media_url || null : null;
+          payload.media_mime = primaryMsgs.length === 1 ? firstMsg.media_mime || null : null;
+          payload.media_filename = primaryMsgs.length === 1 ? firstMsg.media_filename || null : null;
+          payload.message_preview =
+            customPreview ||
+            (primaryMsgs.length > 1
+              ? `${primaryMsgs.length} mensagens selecionadas: ${formatMsgPreview(firstMsg)}`
+              : firstMsg
+                ? formatMsgPreview(firstMsg)
+                : rt.preview);
+        } else if (resolvedTickets.length > 1) {
+          const first = resolvedTickets[0];
+          const namesShort = resolvedTickets
+            .slice(0, 2)
+            .map((x) => x.contact_name)
+            .join(', ');
+          const extra = resolvedTickets.length > 2 ? ` +${resolvedTickets.length - 2}` : '';
+          payload.ticket_id = first.ticket.id;
+          payload.session_name = first.session_name;
+          payload.session_label =
+            new Set(resolvedTickets.map((x) => x.session_label)).size === 1
+              ? first.session_label
+              : `${resolvedTickets.length} conversas`;
+          payload.contact_name = customTitle || `${resolvedTickets.length} conversas (${namesShort}${extra})`;
+          payload.contact_phone = '';
+          payload.message_type = firstMsg ? firstMsg.type || 'chat' : 'group_pin';
+          payload.wa_id = '';
+          payload.media_url = primaryMsgs.length === 1 ? firstMsg.media_url || null : null;
+          payload.media_mime = primaryMsgs.length === 1 ? firstMsg.media_mime || null : null;
+          payload.media_filename = primaryMsgs.length === 1 ? firstMsg.media_filename || null : null;
+          payload.message_preview =
+            customPreview ||
+            (firstMsg
+              ? formatMsgPreview(firstMsg)
+              : `Conversas vinculadas (${resolvedTickets.length}): ${resolvedTickets.map((x) => x.contact_name).join(' • ')}`);
+        }
+
+        if (!payload.message_preview && !payload.note) {
+          return sendJson(res, 400, { error: 'Selecione ao menos uma conversa ou escreva um recado para salvar no topo.' });
+        }
+        if (!payload.message_preview) payload.message_preview = payload.note;
+
+        const { pin, updated } = db.createPinnedNote(payload);
+        broadcast('pin-updated', { pin, updated });
+        db.createAuditLog({
+          action: 'pin_create',
+          actor_user_id: currentUser.id,
+          actor_name: currentUser.name,
+          actor_email: currentUser.email,
+          actor_role: currentUser.role,
+          session_name: pin.session_name,
+          session_label: pin.session_label,
+          ticket_id: pin.ticket_id,
+          contact_name: pin.contact_name,
+          contact_phone: pin.contact_phone,
+          wa_id: pin.wa_id,
+          message_type: pin.message_type,
+          original_body: `${pin.message_preview}${pin.note ? ` — Obs: ${pin.note}` : ''}`,
+          original_media_url: pin.media_url,
+          original_media_mime: pin.media_mime,
+          original_media_filename: pin.media_filename,
+        });
+        return sendJson(res, updated ? 200 : 201, { pin, pins: [pin], updated, count: 1 });
+      }
+
+      const pinActionMatch = pathname.match(/^\/api\/pins\/(\d+)(?:\/(resolve|reopen|toggle-ticket))?$/);
+      if (pinActionMatch) {
+        const pinId = Number(pinActionMatch[1]);
+        const subAction = pinActionMatch[2] || '';
+        const existingPin = db.getPinnedNoteById(pinId);
+        if (!existingPin) return sendJson(res, 404, { error: 'Balão de plantão não encontrado.' });
+
+        if (req.method === 'POST' && subAction === 'toggle-ticket') {
+          if (!db.hasPermission(currentUser, 'can_resolve_pins')) {
+            return sendJson(res, 403, { error: 'Seu perfil não tem permissão para marcar itens do plantão.' });
+          }
+          const body = await readJsonBody(req, 8 * 1024);
+          const itemId = String(body.itemId || '').trim();
+          const tid = Number(body.ticketId || 0);
+          if (!itemId && !tid) return sendJson(res, 400, { error: 'itemId ou ticketId obrigatório.' });
+          const pin = db.togglePinnedTicketDone(pinId, { itemId, ticketId: tid }, currentUser);
+          broadcast('pin-updated', { pin });
+          return sendJson(res, 200, { pin });
+        }
+
+        if (req.method === 'POST' && subAction === 'resolve') {
+          if (!db.hasPermission(currentUser, 'can_resolve_pins')) {
+            return sendJson(res, 403, { error: 'Seu perfil não tem permissão para concluir balões de plantão.' });
+          }
+          const pin = db.resolvePinnedNote(pinId, currentUser);
+          broadcast('pin-updated', { pin });
+          db.createAuditLog({
+            action: 'pin_resolve',
+            actor_user_id: currentUser.id,
+            actor_name: currentUser.name,
+            actor_email: currentUser.email,
+            actor_role: currentUser.role,
+            session_name: pin.session_name,
+            session_label: pin.session_label,
+            ticket_id: pin.ticket_id,
+            contact_name: pin.contact_name,
+            contact_phone: pin.contact_phone,
+            wa_id: pin.wa_id,
+            original_body: `Concluiu pendência de ${pin.contact_name}: ${pin.message_preview}${pin.note ? ` (Obs: ${pin.note})` : ''}`,
+          });
+          return sendJson(res, 200, { pin });
+        }
+
+        if (req.method === 'POST' && subAction === 'reopen') {
+          if (!db.hasPermission(currentUser, 'can_resolve_pins') && currentUser.role !== 'admin') {
+            return sendJson(res, 403, { error: 'Sem permissão para reabrir balões de plantão.' });
+          }
+          const pin = db.reopenPinnedNote(pinId);
+          broadcast('pin-updated', { pin });
+          db.createAuditLog({
+            action: 'pin_reopen',
+            actor_user_id: currentUser.id,
+            actor_name: currentUser.name,
+            actor_email: currentUser.email,
+            actor_role: currentUser.role,
+            session_name: pin.session_name,
+            session_label: pin.session_label,
+            ticket_id: pin.ticket_id,
+            contact_name: pin.contact_name,
+            contact_phone: pin.contact_phone,
+            wa_id: pin.wa_id,
+            original_body: `Reabriu pendência de ${pin.contact_name}: ${pin.message_preview}`,
+          });
+          return sendJson(res, 200, { pin });
+        }
+
+        if (req.method === 'DELETE' && !subAction) {
+          if (currentUser.role !== 'admin' && existingPin.created_by_user_id !== currentUser.id) {
+            return sendJson(res, 403, { error: 'Apenas o supervisor ou quem criou pode excluir este balão.' });
+          }
+          db.deletePinnedNote(pinId);
+          broadcast('pin-deleted', { id: pinId });
+          db.createAuditLog({
+            action: 'pin_delete',
+            actor_user_id: currentUser.id,
+            actor_name: currentUser.name,
+            actor_email: currentUser.email,
+            actor_role: currentUser.role,
+            session_name: existingPin.session_name,
+            session_label: existingPin.session_label,
+            ticket_id: existingPin.ticket_id,
+            contact_name: existingPin.contact_name,
+            contact_phone: existingPin.contact_phone,
+            wa_id: existingPin.wa_id,
+            original_body: `Removeu balão de plantão (${existingPin.contact_name}): ${existingPin.message_preview}`,
+          });
+          return sendJson(res, 200, { ok: true });
+        }
+      }
+
+      if (req.method === 'GET' && pathname === '/api/audit-logs') {
+        if (!db.hasPermission(currentUser, 'can_view_audit')) {
+          return sendJson(res, 403, { error: 'Acesso restrito a perfis com permissão de auditoria.' });
+        }
+        const result = db.listAuditLogs({
+          action: url.searchParams.get('action') || 'deletions',
+          actorUserId: url.searchParams.get('actorUserId') || null,
+          sessionName: url.searchParams.get('sessionName') || 'all',
+          search: url.searchParams.get('search') || '',
+          days: Number(url.searchParams.get('days') ?? 30),
+          limit: Number(url.searchParams.get('limit') || 200),
+        });
+        return sendJson(res, 200, {
+          ...result,
+          users: db.listUsers(),
+          sessions: db.listSessionConfigs(),
+        });
+      }
+
+      if (req.method === 'GET' && pathname === '/api/audit-logs/export') {
+        if (!db.hasPermission(currentUser, 'can_view_audit')) {
+          return sendJson(res, 403, { error: 'Acesso restrito a perfis com permissão de auditoria.' });
+        }
+        const { logs } = db.listAuditLogs({
+          action: url.searchParams.get('action') || 'all',
+          actorUserId: url.searchParams.get('actorUserId') || null,
+          sessionName: url.searchParams.get('sessionName') || 'all',
+          search: url.searchParams.get('search') || '',
+          days: Number(url.searchParams.get('days') ?? 30),
+          limit: 500,
+        });
+        const header = [
+          'Data/Hora',
+          'Ação',
+          'Escopo',
+          'Responsável',
+          'Usuário',
+          'Perfil',
+          'Conta WhatsApp',
+          'Contato',
+          'Telefone',
+          'Enviado Por',
+          'Tipo',
+          'Conteúdo Original',
+          'Arquivo/Mídia',
+        ];
+        const lines = [header.map(csvCell).join(';')];
+        for (const r of logs) {
+          const dt = r.created_at
+            ? new Date(r.created_at).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'medium' })
+            : '';
+          const scopeLabel =
+            r.delete_scope === 'everyone'
+              ? 'Para todos'
+              : r.delete_scope === 'me'
+                ? 'Para mim'
+                : r.delete_scope === 'remote'
+                  ? 'WhatsApp externo'
+                  : '';
+          const roleLabel =
+            r.actor_role === 'admin'
+              ? 'Supervisor'
+              : r.actor_role === 'operator'
+                ? 'Operador'
+                : r.actor_role || '';
+          lines.push(
+            [
+              dt,
+              formatAuditActionLabel(r.action),
+              scopeLabel,
+              r.actor_name,
+              r.actor_email,
+              roleLabel,
+              r.session_label || r.session_name,
+              r.contact_name,
+              r.contact_phone,
+              r.original_sender_name,
+              r.message_type,
+              r.original_body,
+              r.original_media_filename || r.original_media_url || '',
+            ]
+              .map(csvCell)
+              .join(';')
+          );
+        }
+        const stamp = new Date().toISOString().slice(0, 10);
+        const csv = '\uFEFF' + lines.join('\r\n');
+        res.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="auditoria-centralzap-${stamp}.csv"`,
+          'Cache-Control': 'no-store',
+        });
+        res.end(csv);
+        return;
+      }
+
+      // System Auto-Update (GitHub Releases — igual ID Pulse)
+      if (req.method === 'GET' && pathname === '/api/update/status') {
+        return sendJson(res, 200, { update: updater.getPublicState() });
+      }
+      if (req.method === 'POST' && pathname === '/api/update/config') {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas supervisores podem configurar atualizações.' });
+        const body = await readJsonBody(req, 16 * 1024);
+        try {
+          const update = updater.saveConfig({
+            githubRepo: body.githubRepo,
+            githubToken: body.githubToken,
+            autoCheck: body.autoCheck,
+          });
+          return sendJson(res, 200, { update });
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+      }
+      if (req.method === 'POST' && pathname === '/api/update/check') {
+        const update = await updater.checkForUpdates();
+        return sendJson(res, 200, { update });
+      }
+      if (req.method === 'POST' && pathname === '/api/update/download') {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas supervisores podem baixar atualizações.' });
+        try {
+          const update = await updater.downloadUpdate();
+          return sendJson(res, 200, { update });
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+      }
+      if (req.method === 'POST' && pathname === '/api/update/install') {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas supervisores podem instalar atualizações.' });
+        if (!isLoopbackIp(getRequestIp(req))) return sendJson(res, 403, { error: 'Instalação permitida apenas localmente.' });
+        try {
+          const targetVer = updater.state.latestVersion || 'nova versão';
+          db.createAuditLog({
+            action: 'system_update',
+            actor_user_id: currentUser.id,
+            actor_name: currentUser.name,
+            actor_email: currentUser.email,
+            actor_role: currentUser.role,
+            original_body: `Iniciou atualização automática do CentralZap 24h: v${CURRENT_VERSION} → v${targetVer}`,
+          });
+          const resData = updater.installUpdateAndRestart({
+            onBeforeExit: () => {
+              broadcastTrayEvent('tray-exit-for-update', { version: targetVer });
+              setTimeout(() => shutdown(), 250);
+            },
+          });
+          return sendJson(res, 200, resData);
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+      }
+
+      // Metrics
+      if (req.method === 'GET' && pathname === '/api/metrics') {
+        if (!db.hasPermission(currentUser, 'can_view_dashboard')) {
+          return sendJson(res, 403, { error: 'Seu perfil não tem permissão para visualizar o Painel.' });
+        }
+        return sendJson(res, 200, {
+          metrics: db.getMetrics(),
+          sessions: wpp.listSessions(),
+          savedSessions: wpp.listSavedSessions(),
+          sessionConfigs: db.listSessionConfigs(),
+        });
+      }
+
+      return sendJson(res, 404, { error: 'Endpoint não encontrado.' });
+    }
+
+    // Static frontend (public assets only)
+    const reqPath = pathname === '/' ? '/index.html' : pathname;
+    const safePath = path.normalize(reqPath).replace(/^([/\\])+/, '');
+    const filePath = path.join(PUBLIC_DIR, safePath);
+    if ((filePath === PUBLIC_DIR || filePath.startsWith(PUBLIC_DIR + path.sep)) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+      const ext = path.extname(filePath).toLowerCase();
+      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream', 'X-Content-Type-Options': 'nosniff' });
+      fs.createReadStream(filePath).pipe(res);
+      return;
+    }
+
+    sendJson(res, 404, { error: 'Não encontrado.' });
+  } catch (err) {
+    console.error('[api-error]', err?.message || err);
+    const status = err?.message === 'JSON inválido.' || String(err?.message || '').includes('payload muito grande') ? 400 : 500;
+    sendJson(res, status, { error: status === 400 ? (err?.message || 'Requisição inválida.') : safeErrorMessage(err) });
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`CentralZap 24h v${CURRENT_VERSION} rodando em http://${HOST}:${PORT}`);
+  if (HOST !== '127.0.0.1' && HOST !== 'localhost' && HOST !== '::1') {
+    console.log('[AVISO] Servidor exposto na rede. Garanta HTTPS/reverse-proxy e credenciais fortes.');
+  }
+  wpp.startWatchdog();
+  updater.startBackgroundChecks();
+  wpp.autoStartSaved().catch((err) => console.error('Falha ao reconectar celulares salvos:', err?.message));
+});
+
+async function shutdown() {
+  await wpp.closeAll();
+  process.exit(0);
+}
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

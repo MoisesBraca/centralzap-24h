@@ -1,0 +1,20 @@
+# Runtime, dados privados e sessões WhatsApp (NUNCA versionar!)
+data/
+tokens/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+.auth.secret
+update-config.json
+server.log
+port.txt
+.env
+
+# Dependências e artefatos de build (publicar apenas nas GitHub Releases)
+node_modules/
+dist/
+src/WppToast.exe
+*.log
+*.zip
+*.exe
