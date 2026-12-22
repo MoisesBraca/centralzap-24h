@@ -261,6 +261,16 @@ function broadcast(eventName, payload) {
       });
     }
   }
+  // Background Radar Inteligente hooks (never blocks SSE delivery)
+  if (eventName === 'message' && payload?.ticket && payload?.message) {
+    try {
+      onRealtimeMessageForRadar(payload.ticket, payload.message);
+    } catch {}
+  } else if (eventName === 'message-media' && payload?.ticket_id && payload?.wa_id) {
+    try {
+      onRealtimeMediaForRadar(payload);
+    } catch {}
+  }
 }
 
 setInterval(() => {
@@ -282,6 +292,201 @@ const copilot = new CopilotService({
   mediaDir: MEDIA_DIR,
   db,
 });
+
+// --- Radar Inteligente de Antecipação (background debounce + quota-safe triage) ---
+const radarTimers = new Map();
+const radarInFlight = new Set();
+const radarAutoRuns = [];
+
+function cancelRadarTimer(ticketId) {
+  const tid = Number(ticketId);
+  if (radarTimers.has(tid)) {
+    clearTimeout(radarTimers.get(tid));
+    radarTimers.delete(tid);
+  }
+}
+
+function isShortAudioFile(mediaUrl, mediaMime, msgType) {
+  const isAudio =
+    String(mediaMime || '').toLowerCase().startsWith('audio/') ||
+    msgType === 'ptt' ||
+    msgType === 'audio';
+  if (!isAudio || !mediaUrl) return false;
+  const full = path.resolve(MEDIA_DIR, path.basename(String(mediaUrl)));
+  if (!full.startsWith(path.resolve(MEDIA_DIR) + path.sep) || !fs.existsSync(full)) return false;
+  try {
+    const st = fs.statSync(full);
+    // ~2 minutes of WhatsApp OGG/Opus is typically < 500 KB; cap at 2.5 MB for safety
+    return st.size > 0 && st.size <= 2.5 * 1024 * 1024;
+  } catch {
+    return false;
+  }
+}
+
+async function runTicketRadarAnalysis(ticketId, { manual = false } = {}) {
+  const tid = Number(ticketId);
+  if (!tid || radarInFlight.has(tid)) return db.getTicketRadar(tid);
+  const ticket = db.getTicketById(tid);
+  if (!ticket) return null;
+
+  const cid = String(ticket.chat_id || '').toLowerCase();
+  if (cid.endsWith('@newsletter') || cid.endsWith('@broadcast') || cid.endsWith('@bot')) return null;
+
+  const stateCop = copilot.getPublicState();
+  if (!stateCop.ready || (!manual && copilot.config.features.radar === false)) return null;
+  if (!manual && ticket.is_group && copilot.config.features.radarIgnoreGroups !== false) return null;
+
+  const messages = db.listMessagesByTicket(tid, 16, false);
+  const valid = messages.filter((m) => !m.deleted);
+  if (!valid.length) return null;
+  const latest = valid[valid.length - 1];
+  if (latest.from_me) {
+    const answered = db.markTicketRadarAnswered(tid);
+    if (answered) broadcast('radar-updated', { radar: answered });
+    return answered;
+  }
+
+  // Quota guard on automatic background runs (max 12 auto calls/min)
+  if (!manual) {
+    const now = Date.now();
+    while (radarAutoRuns.length && now - radarAutoRuns[0] > 60 * 1000) radarAutoRuns.shift();
+    if (radarAutoRuns.length >= 12) return db.getTicketRadar(tid);
+    radarAutoRuns.push(now);
+  }
+
+  radarInFlight.add(tid);
+  try {
+    let audioTranscript = '';
+    // Pre-transcribe short incoming audio automatically (when enabled & media already on disk)
+    const allowAutoAudio = manual || copilot.config.features.radarAutoAudio !== false;
+    if (
+      allowAutoAudio &&
+      copilot.config.features.transcribe !== false &&
+      isShortAudioFile(latest.media_url, latest.media_mime, latest.type)
+    ) {
+      try {
+        const tr = await copilot.transcribeAudio({
+          waId: latest.wa_id,
+          mediaUrl: latest.media_url,
+          mediaMime: latest.media_mime,
+          contactName: ticket.contact_name || ticket.contact_phone || 'Contato',
+        });
+        if (tr?.transcript) {
+          audioTranscript = tr.transcript;
+          broadcast('ai-inline-ready', {
+            ticket_id: tid,
+            wa_id: latest.wa_id,
+            kind: 'transcribe',
+            result: { ...tr, kind: 'transcribe' },
+          });
+        }
+      } catch (e) {
+        console.error('[radar-audio]', e?.message || e);
+      }
+    }
+
+    const analyzed = await copilot.analyzeTicketRadar({
+      contactName: ticket.contact_name || ticket.contact_phone || 'Contato',
+      sessionLabel: ticket.session_label || ticket.session_name,
+      messages: valid,
+      condoRules: db.listCondoRules(),
+      audioTranscript,
+    });
+
+    // Race check: did operator reply while AI was running?
+    const freshMsgs = db.listMessagesByTicket(tid, 4, false).filter((m) => !m.deleted);
+    if (freshMsgs.length && freshMsgs[freshMsgs.length - 1].from_me) {
+      const answered = db.markTicketRadarAnswered(tid);
+      if (answered) broadcast('radar-updated', { radar: answered });
+      return answered;
+    }
+
+    const saved = db.upsertTicketRadar(tid, {
+      ...analyzed,
+      status: 'ready',
+    });
+    broadcast('radar-updated', { radar: saved });
+    return saved;
+  } catch (err) {
+    console.error('[radar]', err?.message || err);
+    // Do not leave stuck in "analyzing"
+    const existing = db.getTicketRadar(tid);
+    if (existing && existing.status === 'analyzing') {
+      const recovered = db.upsertTicketRadar(tid, {
+        needs_reply: existing.needs_reply,
+        status: 'ready',
+        summary: existing.summary === 'Analisando mensagem...' ? 'Aguardando atendimento' : existing.summary,
+      });
+      broadcast('radar-updated', { radar: recovered });
+    }
+    if (manual) throw err;
+    return null;
+  } finally {
+    radarInFlight.delete(tid);
+  }
+}
+
+function onRealtimeMessageForRadar(ticket, message) {
+  if (!ticket?.id || !message || message.deleted) return;
+  const tid = Number(ticket.id);
+  if (message.from_me) {
+    cancelRadarTimer(tid);
+    const answered = db.markTicketRadarAnswered(tid);
+    if (answered) broadcast('radar-updated', { radar: answered });
+    return;
+  }
+  const cid = String(ticket.chat_id || '').toLowerCase();
+  if (cid.endsWith('@newsletter') || cid.endsWith('@broadcast') || cid.endsWith('@bot')) return;
+  if (message.body === '[call_log]') return;
+  if (ticket.is_group && copilot.config.features.radarIgnoreGroups !== false) return;
+  if (!copilot.getPublicState().ready || copilot.config.features.radar === false) return;
+
+  const existing = db.getTicketRadar(tid);
+  const waitingSince = existing?.needs_reply && existing.waiting_since ? existing.waiting_since : Number(message.timestamp || Date.now());
+  const pendingRow = db.upsertTicketRadar(tid, {
+    needs_reply: existing?.needs_reply || false,
+    urgency: existing?.needs_reply ? existing.urgency : 'normal',
+    category: existing?.needs_reply ? existing.category : 'Analisando...',
+    cat_icon: existing?.needs_reply ? existing.cat_icon : '✨',
+    summary: existing?.needs_reply ? existing.summary : 'Analisando mensagem...',
+    waiting_since: waitingSince,
+    last_msg_wa_id: String(message.wa_id || ''),
+    status: 'analyzing',
+  });
+  broadcast('radar-updated', { radar: pendingRow });
+
+  cancelRadarTimer(tid);
+  const delayMs =
+    process.env.NODE_ENV === 'test'
+      ? 120
+      : Math.max(3, Math.min(20, Number(copilot.config.radarDebounceSec) || 8)) * 1000;
+  const handle = setTimeout(() => {
+    radarTimers.delete(tid);
+    runTicketRadarAnalysis(tid, { manual: false }).catch(() => {});
+  }, delayMs);
+  radarTimers.set(tid, handle);
+}
+
+function onRealtimeMediaForRadar(payload) {
+  const tid = Number(payload.ticket_id || 0);
+  if (!tid || !payload.media_url) return;
+  if (!copilot.getPublicState().ready || copilot.config.features.radar === false || copilot.config.features.radarAutoAudio === false) {
+    return;
+  }
+  if (!String(payload.media_mime || '').toLowerCase().startsWith('audio/')) return;
+  const ticket = db.getTicketById(tid);
+  if (!ticket || (ticket.is_group && copilot.config.features.radarIgnoreGroups !== false)) return;
+  const msgs = db.listMessagesByTicket(tid, 3, false).filter((m) => !m.deleted);
+  const latest = msgs[msgs.length - 1];
+  if (!latest || latest.from_me || latest.wa_id !== payload.wa_id) return;
+  // Re-schedule quickly so audio gets pre-transcribed & re-triaged with full transcript
+  cancelRadarTimer(tid);
+  const handle = setTimeout(() => {
+    radarTimers.delete(tid);
+    runTicketRadarAnalysis(tid, { manual: false }).catch(() => {});
+  }, process.env.NODE_ENV === 'test' ? 120 : 1200);
+  radarTimers.set(tid, handle);
+}
 
 function broadcastTrayEvent(eventName, payload = {}) {
   for (const res of trayClients) {
@@ -625,6 +830,7 @@ const server = http.createServer(async (req, res) => {
           updateState: updater.getPublicState(),
           copilotState: copilot.getPublicState(),
           condoRules: db.listCondoRules(),
+          radarItems: db.listTicketRadars(300),
         });
       }
 
@@ -813,7 +1019,8 @@ const server = http.createServer(async (req, res) => {
             const updated = db.updateTicket(ticketId, { unread_count: 0 });
             broadcast('ticket-update', updated);
           }
-          return sendJson(res, 200, { messages });
+          const aiCache = db.getAiCacheBatch(messages.map((m) => m.wa_id));
+          return sendJson(res, 200, { messages, aiCache });
         }
 
         if (req.method === 'POST' && sub === 'typing') {
@@ -1908,6 +2115,61 @@ const server = http.createServer(async (req, res) => {
         } catch (err) {
           return sendJson(res, 400, { error: safeErrorMessage(err) });
         }
+      }
+
+      // Radar Inteligente de Antecipação (triagem sem resposta + rascunhos prontos)
+      if (req.method === 'GET' && pathname === '/api/copilot/radar') {
+        return sendJson(res, 200, { items: db.listTicketRadars(300) });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/copilot/radar/analyze') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 20, key: 'ai-radar-one' })) return;
+        const body = await readJsonBody(req, 8 * 1024);
+        const ticketId = Number(body.ticketId || 0);
+        if (!ticketId) return sendJson(res, 400, { error: 'Informe ticketId.' });
+        try {
+          const radar = await runTicketRadarAnalysis(ticketId, { manual: true });
+          return sendJson(res, 200, { radar });
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/copilot/radar/dismiss') {
+        const body = await readJsonBody(req, 8 * 1024);
+        const ticketId = Number(body.ticketId || 0);
+        if (!ticketId) return sendJson(res, 400, { error: 'Informe ticketId.' });
+        cancelRadarTimer(ticketId);
+        const radar = db.dismissTicketRadar(ticketId);
+        if (radar) broadcast('radar-updated', { radar });
+        return sendJson(res, 200, { radar });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/copilot/radar/scan-unread') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 6, key: 'ai-radar-scan' })) return;
+        const body = await readJsonBody(req, 8 * 1024);
+        try {
+          copilot.ensureFeatureReady('radar');
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+        const limit = Math.min(8, Math.max(1, Number(body.limit) || 6));
+        const candidates = db.listUnansweredCandidateTickets({
+          ignoreGroups: copilot.config.features.radarIgnoreGroups !== false,
+          limit,
+        });
+        const results = [];
+        for (const tk of candidates) {
+          try {
+            const r = await runTicketRadarAnalysis(tk.id, { manual: true });
+            if (r) results.push(r);
+          } catch {}
+        }
+        return sendJson(res, 200, {
+          scanned: candidates.length,
+          waitingCount: results.filter((x) => x.needs_reply).length,
+          items: db.listTicketRadars(300),
+        });
       }
 
       // System Auto-Update (GitHub Releases — igual ID Pulse)

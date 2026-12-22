@@ -74,6 +74,9 @@
     condoRules: [],
     aiInlineCache: {}, // waId -> transcription/photo result for immediate re-render
     aiResultCtx: null, // { copyText, ticketId, suggestedPinNote, urgency }
+    radarMap: {}, // ticketId -> ticket_radar object
+    radarDraftDismissed: {}, // ticketId -> last_msg_wa_id dismissed
+    radarCalmTone: {}, // ticketId -> boolean
   };
 
   function isAdmin() {
@@ -189,6 +192,9 @@
     state.condoRules = [];
     state.aiInlineCache = {};
     state.aiResultCtx = null;
+    state.radarMap = {};
+    state.radarDraftDismissed = {};
+    state.radarCalmTone = {};
     state.contacts = [];
     state.activeTicketId = null;
     state.messages = [];
@@ -470,12 +476,17 @@
       state.updateState = boot.updateState || null;
       state.copilotState = boot.copilotState || null;
       state.condoRules = boot.condoRules || [];
+      state.radarMap = {};
+      (boot.radarItems || []).forEach((r) => {
+        if (r && r.ticket_id) state.radarMap[Number(r.ticket_id)] = r;
+      });
       state.auditBadgeCount = can('can_view_audit') ? Number(boot.auditDeletions24h || 0) : 0;
 
       applyRoleUI();
       renderPinBar();
       renderUpdateUI();
       renderCopilotUI();
+      renderRadarUI();
       populateSessionSelectors();
       if (can('can_manage_sessions')) renderConnections();
       if (can('can_manage_replies')) renderAutoRules();
@@ -803,6 +814,42 @@
       const data = JSON.parse(e.data || '{}');
       state.condoRules = data.condoRules || [];
       renderCondoRulesList();
+    });
+
+    es.addEventListener('radar-updated', (e) => {
+      const { radar } = JSON.parse(e.data || '{}');
+      if (!radar || !radar.ticket_id) return;
+      const tid = Number(radar.ticket_id);
+      const prev = state.radarMap[tid];
+      if (prev && prev.last_msg_wa_id !== radar.last_msg_wa_id) {
+        delete state.radarDraftDismissed[tid];
+        delete state.radarCalmTone[tid];
+      }
+      state.radarMap[tid] = radar;
+      renderRadarUI();
+      scheduleListRender();
+      if (state.activeTicketId === tid) renderSingleChatRadar();
+      if (state.splitMode) {
+        state.splitPanes.forEach((pane, idx) => {
+          if (pane.ticketId === tid) renderSplitPane(idx);
+        });
+      }
+    });
+
+    es.addEventListener('ai-inline-ready', (e) => {
+      const { wa_id, result } = JSON.parse(e.data || '{}');
+      if (!wa_id || !result) return;
+      state.aiInlineCache[wa_id] = result;
+      document.querySelectorAll('[data-ai-slot]').forEach((slot) => {
+        if (slot.dataset.aiSlot === wa_id) {
+          slot.innerHTML = buildAiInlineCardHtml(wa_id, result);
+        }
+      });
+      document.querySelectorAll('[data-ai-transcribe]').forEach((btn) => {
+        if (btn.dataset.aiTranscribe === wa_id && result.kind === 'transcribe') {
+          btn.textContent = '✅ Transcrito';
+        }
+      });
     });
 
     es.addEventListener('audit-purged', (e) => {
@@ -1339,18 +1386,32 @@
 
     const isGroup = Boolean(t.is_group || cid.endsWith('@g.us'));
     if (state.chatFilter === 'unread' && !(Number(t.unread_count || 0) > 0)) return false;
+    if (state.chatFilter === 'waiting' && !state.radarMap[t.id]?.needs_reply) return false;
     if (state.chatFilter === 'groups' && !isGroup) return false;
     if (state.chatFilter === 'direct' && isGroup) return false;
 
     const q = ($('ticketSearch')?.value || '').trim().toLowerCase();
     if (q) {
-      const hay = `${t.contact_name || ''} ${t.contact_phone || ''} ${t.last_message_text || ''}`.toLowerCase();
+      const rSum = state.radarMap[t.id]?.summary || '';
+      const hay = `${t.contact_name || ''} ${t.contact_phone || ''} ${t.last_message_text || ''} ${rSum}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   }
 
   function sortTickets(list) {
+    if (state.chatFilter === 'waiting') {
+      const urgRank = { urgent: 0, warn: 1, normal: 2, none: 3 };
+      list.sort((a, b) => {
+        const ra = state.radarMap[a.id];
+        const rb = state.radarMap[b.id];
+        const ua = urgRank[ra?.urgency] ?? 2;
+        const ub = urgRank[rb?.urgency] ?? 2;
+        if (ua !== ub) return ua - ub;
+        return (ra?.waiting_since || a.last_message_at || 0) - (rb?.waiting_since || b.last_message_at || 0);
+      });
+      return;
+    }
     list.sort((a, b) => (b.last_message_at || 0) - (a.last_message_at || 0));
   }
 
@@ -1431,6 +1492,8 @@
       contactsCnt.textContent = contactsInTab > 999 ? '999+' : String(contactsInTab);
       contactsCnt.classList.toggle('hidden', contactsInTab === 0);
     }
+
+    renderRadarUI();
   }
 
   function renderPhoneTabs() {
@@ -1681,6 +1744,8 @@
           ? can('can_manage_sessions')
             ? 'Nenhum grupo visível. Ative <strong>Grupos: visíveis</strong> na aba <strong>Contas</strong> se quiser exibir grupos.'
             : 'Nenhum grupo visível no momento.'
+          : state.chatFilter === 'waiting'
+            ? '✅ Nenhuma pergunta aguardando resposta no Radar IA! Use <strong>⚡ Copiloto → Varrer Pendentes</strong> se quiser analisar conversas antigas.'
           : state.chatFilter === 'unread'
             ? 'Tudo lido! Nenhuma conversa pendente neste filtro.'
             : 'Nenhuma conversa disponível neste filtro.';
@@ -1695,8 +1760,10 @@
         const accLabel = t.session_label || t.session_name;
         const pHtml = presenceListHtml(t);
         const bodyTxt = displayBody(t.last_message_text);
+        const radarCls = getTicketRadarClass(t);
+        const radarRowHtml = buildTicketRadarRowHtml(t);
         return `
-          <div class="ticket-item ${t.id === state.activeTicketId ? 'active' : ''}" data-ticket="${t.id}">
+          <div class="ticket-item ${radarCls} ${t.id === state.activeTicketId ? 'active' : ''}" data-ticket="${t.id}">
             <div class="avatar">${avatarInnerHtml(t)}</div>
             <div class="ticket-body">
               <div class="ticket-top">
@@ -1710,6 +1777,7 @@
                   ${hasUnread ? `<span class="unread-badge">${t.unread_count}</span>` : ''}
                 </span>
               </div>
+              ${radarRowHtml}
             </div>
           </div>
         `;
@@ -1763,10 +1831,14 @@
     $('chatEmpty').classList.add('hidden');
     $('chatActive').classList.remove('hidden');
     updateSingleChatHeader(ticket);
+    renderSingleChatRadar();
     refreshPresenceUI();
 
     try {
       const msgsRes = await api(`/api/tickets/${ticketId}/messages?sync=${forceSync ? 'true' : 'false'}`);
+      if (msgsRes.aiCache && typeof msgsRes.aiCache === 'object') {
+        Object.assign(state.aiInlineCache, msgsRes.aiCache);
+      }
       state.messages = msgsRes.messages || [];
       renderMessages();
     } catch (err) {
@@ -2918,8 +2990,10 @@
         const hasUnread = Number(t.unread_count || 0) > 0;
         const pHtml = presenceListHtml(t);
         const bodyTxt = displayBody(t.last_message_text);
+        const radarCls = getTicketRadarClass(t);
+        const radarRowHtml = buildTicketRadarRowHtml(t);
         return `
-          <div class="ticket-item ${t.id === pane.ticketId ? 'active' : ''}" data-split-pick="${idx}:${t.id}">
+          <div class="ticket-item ${radarCls} ${t.id === pane.ticketId ? 'active' : ''}" data-split-pick="${idx}:${t.id}">
             <div class="avatar">${avatarInnerHtml(t)}</div>
             <div class="ticket-body">
               <div class="ticket-top">
@@ -2930,6 +3004,7 @@
                 <div class="ticket-preview ${!pHtml && !bodyTxt ? 'is-empty' : ''}" data-preview-for="${t.id}">${pHtml || esc(bodyTxt || 'Clique para abrir')}</div>
                 ${hasUnread ? `<span class="unread-badge">${t.unread_count}</span>` : ''}
               </div>
+              ${radarRowHtml}
             </div>
           </div>
         `;
@@ -2987,6 +3062,9 @@
     renderSplitPane(idx);
     try {
       const res = await api(`/api/tickets/${ticketId}/messages?sync=${forceSync ? 'true' : 'false'}`);
+      if (res.aiCache && typeof res.aiCache === 'object') {
+        Object.assign(state.aiInlineCache, res.aiCache);
+      }
       pane.messages = res.messages || [];
       updateSplitMessagesDOM(idx);
     } catch (err) {
@@ -3030,6 +3108,21 @@
     const copReady = Boolean(state.copilotState?.ready);
     const showSplitSum = Boolean(copReady && (state.copilotState?.features?.summarize || state.copilotState?.features?.occurrence));
     const showSplitComp = Boolean(copReady && (state.copilotState?.features?.suggest || state.copilotState?.features?.improve));
+    const showSplitRadarBtn = Boolean(copReady && state.copilotState?.features?.radar !== false);
+    const splitRadar = activeTicket ? state.radarMap[activeTicket.id] : null;
+    const splitShowExtract = Boolean(
+      splitRadar &&
+        ((splitRadar.extracted && splitRadar.extracted.length) || splitRadar.needs_reply)
+    );
+    const splitCalm = Boolean(activeTicket && state.radarCalmTone[activeTicket.id]);
+    const splitDraftTxt = splitRadar ? (splitCalm ? splitRadar.draft_calm || splitRadar.draft_normal : splitRadar.draft_normal || splitRadar.draft_calm) : '';
+    const splitShowDraft = Boolean(
+      activeTicket &&
+        splitRadar &&
+        splitRadar.needs_reply &&
+        splitDraftTxt &&
+        state.radarDraftDismissed[activeTicket.id] !== splitRadar.last_msg_wa_id
+    );
 
     container.innerHTML = `
       <div class="split-pane-head">
@@ -3063,10 +3156,27 @@
                   </div>
                 </div>
                 <div class="row-gap">
+                  ${showSplitRadarBtn ? `<button id="splitAiRadar${idx}" type="button" class="btn chat-radar-btn sm" title="Analisar conversa no Radar IA (extrai dados e prepara resposta)">⚡</button>` : ''}
                   ${showSplitSum ? `<button id="splitAiSum${idx}" type="button" class="btn chat-ai-btn sm" title="Resumir conversa ou gerar ocorrência (Copiloto IA)">✨</button>` : ''}
                   <button id="splitSync${idx}" class="btn icon-btn sm-icon" title="Sincronizar">${ICON_SYNC}</button>
                 </div>
               </div>
+              ${
+                splitShowExtract
+                  ? `<div id="splitRadarExtract${idx}" class="radar-extract-bar">
+                      <span class="radar-extract-lbl">✨</span>
+                      <div class="radar-extract-chips">
+                        ${(splitRadar.extracted || [])
+                          .map((it) => `<button type="button" class="radar-data-chip" data-radar-copy="${esc(it.value)}">📋 <em>${esc(it.label)}:</em> <strong>${esc(it.value)}</strong></button>`)
+                          .join('')}
+                      </div>
+                      <div class="radar-extract-actions">
+                        ${splitRadar.pin_suggestion ? `<button id="splitRadarPin${idx}" type="button" class="radar-mini-btn pin" title="Mandar p/ Plantão">📌</button>` : ''}
+                        ${splitRadar.needs_reply ? `<button id="splitRadarDismiss${idx}" type="button" class="radar-mini-btn ok" title="Marcar sem pendência">✓ Ok</button>` : ''}
+                      </div>
+                    </div>`
+                  : ''
+              }
               <div id="splitMsgs${idx}" class="messages-list"></div>
               <div id="splitReply${idx}" class="reply-preview ${pane.replyTo ? '' : 'hidden'}">
                 <div>
@@ -3093,6 +3203,22 @@
                   <button id="splitSelectFwd${idx}" class="btn primary sm" ${pane.selectedWaIds.size ? '' : 'disabled'}>${pane.selectedWaIds.size ? `Encaminhar (${pane.selectedWaIds.size}) →` : 'Encaminhar →'}</button>
                 </div>
               </div>
+              ${
+                splitShowDraft
+                  ? `<div id="splitRadarDraft${idx}" class="radar-draft-bar compact">
+                      <div class="radar-draft-head">
+                        <span class="radar-draft-title">✨ Resposta pronta${splitRadar.condo_rule_matched ? ` • ${esc(splitRadar.condo_rule_matched)}` : ''}</span>
+                        <span class="radar-draft-safe">Revise antes</span>
+                      </div>
+                      <div class="radar-draft-text">${esc(splitDraftTxt)}</div>
+                      <div class="radar-draft-actions">
+                        <button id="splitRadarUse${idx}" type="button" class="btn primary sm">✓ Usar</button>
+                        <button id="splitRadarTone${idx}" type="button" class="btn secondary sm">${splitCalm ? '↩️ Padrão' : '🕊️ Diplomática'}</button>
+                        <button id="splitRadarClose${idx}" type="button" class="btn ghost sm">✕</button>
+                      </div>
+                    </div>`
+                  : ''
+              }
               <div class="chat-composer">
                 <input id="splitFile${idx}" type="file" class="hidden" />
                 ${showSplitComp ? `<button id="splitAiComp${idx}" type="button" class="btn ai-compose-btn" title="Copiloto IA: clique com o campo vazio para Sugerir Resposta, ou com texto para Melhorar (Shift+Clique = Tom Diplomático)">✨</button>` : ''}
@@ -3135,6 +3261,39 @@
     if (activeTicket) {
       updateSplitMessagesDOM(idx);
       document.getElementById(`splitSync${idx}`).addEventListener('click', () => selectSplitTicket(idx, activeTicket.id, true));
+      document.getElementById(`splitAiRadar${idx}`)?.addEventListener('click', (e) => {
+        runManualRadarForTicket(activeTicket.id, e.currentTarget);
+      });
+      document.getElementById(`splitRadarExtract${idx}`)?.querySelectorAll('[data-radar-copy]').forEach((chip) => {
+        chip.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(chip.dataset.radarCopy || '');
+            toast(`📋 Copiado: ${chip.dataset.radarCopy}`);
+          } catch {}
+        });
+      });
+      document.getElementById(`splitRadarPin${idx}`)?.addEventListener('click', () => {
+        openPinFromRadar(activeTicket.id);
+      });
+      document.getElementById(`splitRadarDismiss${idx}`)?.addEventListener('click', () => {
+        dismissRadarForTicket(activeTicket.id);
+      });
+      document.getElementById(`splitRadarUse${idx}`)?.addEventListener('click', () => {
+        const inp = document.getElementById(`splitInput${idx}`);
+        if (inp && splitDraftTxt) {
+          inp.value = splitDraftTxt;
+          inp.focus();
+          toast('✨ Rascunho inserido! Revise e aperte Enter.');
+        }
+      });
+      document.getElementById(`splitRadarTone${idx}`)?.addEventListener('click', () => {
+        state.radarCalmTone[activeTicket.id] = !state.radarCalmTone[activeTicket.id];
+        renderSplitPane(idx);
+      });
+      document.getElementById(`splitRadarClose${idx}`)?.addEventListener('click', () => {
+        if (splitRadar) state.radarDraftDismissed[activeTicket.id] = splitRadar.last_msg_wa_id || '1';
+        renderSplitPane(idx);
+      });
       document.getElementById(`splitAiSum${idx}`)?.addEventListener('click', () => {
         if (state.copilotState?.features?.summarize) runChatSummary(activeTicket.id);
         else runChatOccurrence(activeTicket.id);
@@ -5873,8 +6032,10 @@
 
     $('btnTopCopilot')?.classList.toggle('is-ready', ready);
     $('btnChatAiSummary')?.classList.toggle('hidden', !(ready && (f.summarize || f.occurrence)));
+    $('btnChatAiRadar')?.classList.toggle('hidden', !(ready && f.radar !== false));
     $('btnAiCompose')?.classList.toggle('hidden', !(ready && (f.suggest || f.improve)));
     $('btnPinShiftSummary')?.classList.toggle('hidden', !(ready && f.shiftSummary));
+    renderRadarUI();
 
     const pill = $('copilotStatusPill');
     if (pill) {
@@ -5997,6 +6158,12 @@
     if ($('copFeatShift')) $('copFeatShift').checked = f.shiftSummary !== false;
     if ($('copFeatAsk')) $('copFeatAsk').checked = f.ask !== false;
     if ($('copFeatReadPhoto')) $('copFeatReadPhoto').checked = Boolean(f.readPhoto);
+    if ($('copFeatRadar')) $('copFeatRadar').checked = f.radar !== false;
+    if ($('copFeatRadarDraft')) $('copFeatRadarDraft').checked = f.radarDraft !== false;
+    if ($('copFeatRadarAutoAudio')) $('copFeatRadarAutoAudio').checked = f.radarAutoAudio !== false;
+    if ($('copFeatRadarIgnoreGroups')) $('copFeatRadarIgnoreGroups').checked = f.radarIgnoreGroups !== false;
+    if ($('copRadarUrgentMin')) $('copRadarUrgentMin').value = String(c.radarUrgentMin || 2);
+    if ($('copRadarNormalMin')) $('copRadarNormalMin').value = String(c.radarNormalMin || 5);
     if ($('copConfigMsg')) {
       $('copConfigMsg').textContent = '';
       $('copConfigMsg').className = 'account-feedback hidden';
@@ -6200,7 +6367,13 @@
         shiftSummary: Boolean($('copFeatShift')?.checked),
         ask: Boolean($('copFeatAsk')?.checked),
         readPhoto: Boolean($('copFeatReadPhoto')?.checked),
+        radar: Boolean($('copFeatRadar')?.checked),
+        radarDraft: Boolean($('copFeatRadarDraft')?.checked),
+        radarAutoAudio: Boolean($('copFeatRadarAutoAudio')?.checked),
+        radarIgnoreGroups: Boolean($('copFeatRadarIgnoreGroups')?.checked),
       },
+      radarUrgentMin: Number($('copRadarUrgentMin')?.value || 2),
+      radarNormalMin: Number($('copRadarNormalMin')?.value || 5),
     };
     const gk = ($('copGeminiKey')?.value || '').trim();
     const qk = ($('copGroqKey')?.value || '').trim();
@@ -6314,6 +6487,340 @@
     if ($('pinNoteInput') && ctx.suggestedPinNote) $('pinNoteInput').value = ctx.suggestedPinNote;
     syncPinTargetUI();
   });
+
+  // --- RADAR INTELIGENTE DE ANTECIPAÇÃO (SEM RESPOSTA + RESPOSTA PRONTA) ---
+  function formatWaitDuration(sinceMs) {
+    const ts = Number(sinceMs || 0);
+    if (!ts) return '';
+    const mins = Math.max(0, Math.floor((Date.now() - ts) / 60000));
+    if (mins < 1) return 'agora';
+    if (mins < 60) return `${mins} min`;
+    const hrs = Math.floor(mins / 60);
+    const rem = mins % 60;
+    return rem ? `${hrs}h${rem}m` : `${hrs}h`;
+  }
+
+  function getWaitingRadarTickets() {
+    const validIds = new Set(state.allTickets.map((t) => t.id));
+    const list = [];
+    for (const [tidStr, r] of Object.entries(state.radarMap || {})) {
+      const tid = Number(tidStr);
+      if (!r || !r.needs_reply || !validIds.has(tid)) continue;
+      const ticket = state.allTickets.find((t) => t.id === tid);
+      if (ticket) list.push({ ticket, radar: r });
+    }
+    const urgRank = { urgent: 0, warn: 1, normal: 2, none: 3 };
+    list.sort((a, b) => {
+      const ua = urgRank[a.radar.urgency] ?? 2;
+      const ub = urgRank[b.radar.urgency] ?? 2;
+      if (ua !== ub) return ua - ub;
+      return (a.radar.waiting_since || 0) - (b.radar.waiting_since || 0);
+    });
+    return list;
+  }
+
+  function getTicketRadarClass(ticket) {
+    const r = state.radarMap?.[ticket?.id];
+    if (!r || !r.needs_reply) return '';
+    if (r.urgency === 'urgent') return 'radar-urg-urgent';
+    if (r.urgency === 'warn') return 'radar-urg-warn';
+    return 'radar-urg-normal';
+  }
+
+  function buildTicketRadarRowHtml(ticket) {
+    const r = state.radarMap?.[ticket?.id];
+    if (!r) return '';
+    if (r.status === 'analyzing') {
+      return `<div class="ticket-radar-row"><span class="ticket-radar-badge is-analyzing">✨ Analisando...</span></div>`;
+    }
+    if (r.needs_reply) {
+      const urgCls = r.urgency === 'urgent' ? 'urg-urgent' : r.urgency === 'warn' ? 'urg-warn' : 'urg-normal';
+      const waitTxt = formatWaitDuration(r.waiting_since || ticket.last_message_at);
+      const label = `${r.cat_icon || '⚡'} ${r.category || 'Atenção'}${waitTxt ? ` · ${waitTxt}` : ''}`;
+      const sum = r.summary ? `<span class="ticket-radar-sum" title="${esc(r.summary)}">${esc(r.summary)}</span>` : '';
+      return `<div class="ticket-radar-row"><span class="ticket-radar-badge ${urgCls}">${esc(label)}</span>${sum}</div>`;
+    }
+    if (r.category === 'Sem pendência' && Date.now() - Number(r.updated_at || 0) < 6 * 60 * 60 * 1000) {
+      return `<div class="ticket-radar-row"><span class="ticket-radar-badge is-ok">✓ Sem pendência</span></div>`;
+    }
+    return '';
+  }
+
+  function renderRadarUI() {
+    const cop = state.copilotState || {};
+    const radarEnabled = Boolean(cop.ready && cop.features?.radar !== false);
+    const waitingAll = getWaitingRadarTickets();
+    const waitingInSession = waitingAll.filter(
+      ({ ticket }) => state.sessionFilter === 'all' || ticket.session_name === state.sessionFilter
+    );
+    const urgentCount = waitingAll.filter(({ radar }) => radar.urgency === 'urgent').length;
+
+    const topBtn = $('btnTopRadar');
+    const topLbl = $('topRadarLabel');
+    if (topBtn && topLbl) {
+      topBtn.classList.toggle('hidden', waitingAll.length === 0);
+      topBtn.classList.toggle('is-urgent', urgentCount > 0);
+      topBtn.classList.toggle('is-active', state.chatFilter === 'waiting');
+      topLbl.textContent =
+        urgentCount > 0
+          ? `${waitingAll.length} sem resposta (${urgentCount} urgente${urgentCount > 1 ? 's' : ''})`
+          : `${waitingAll.length} sem resposta`;
+    }
+
+    const filterCnt = $('waitingFilterCount');
+    if (filterCnt) {
+      filterCnt.textContent = String(waitingInSession.length);
+      filterCnt.classList.toggle('hidden', waitingInSession.length === 0);
+    }
+
+    const bar = $('radarBar');
+    const pillsEl = $('radarBarPills');
+    if (bar && pillsEl) {
+      const showBar = radarEnabled && waitingAll.length > 0;
+      bar.classList.toggle('hidden', !showBar);
+      if (showBar) {
+        pillsEl.innerHTML = waitingAll
+          .slice(0, 12)
+          .map(({ ticket, radar }) => {
+            const dot = radar.urgency === 'urgent' ? '🔴' : radar.urgency === 'warn' ? '🟡' : '🔵';
+            const cls = radar.urgency === 'urgent' ? 'urg-urgent' : radar.urgency === 'warn' ? 'urg-warn' : '';
+            const shortName = displayContactName(ticket).split('—')[0].trim().slice(0, 22);
+            const waitTxt = formatWaitDuration(radar.waiting_since || ticket.last_message_at);
+            return `<button type="button" class="radar-pill-item ${cls}" data-radar-jump="${ticket.id}" title="${esc(radar.summary || displayContactName(ticket))}">
+              <span>${dot}</span>
+              <strong>${esc(shortName)}</strong>
+              <span class="radar-pill-wait">· ${esc(radar.category || 'Atenção')}${waitTxt ? ` (${esc(waitTxt)})` : ''}</span>
+            </button>`;
+          })
+          .join('');
+        pillsEl.querySelectorAll('[data-radar-jump]').forEach((btn) => {
+          btn.addEventListener('click', () => jumpToTicketFromRadar(Number(btn.dataset.radarJump)));
+        });
+      }
+    }
+  }
+
+  function jumpToTicketFromRadar(ticketId) {
+    const tk = state.allTickets.find((x) => x.id === ticketId);
+    if (!tk) return;
+    switchView('inbox');
+    if (state.splitMode) {
+      const idx = state.splitPanes.findIndex((p) => p.session === tk.session_name);
+      const targetIdx = idx >= 0 ? idx : 0;
+      state.splitPanes[targetIdx].session = tk.session_name;
+      selectSplitTicket(targetIdx, tk.id, false);
+    } else {
+      if (state.sessionFilter !== 'all' && state.sessionFilter !== tk.session_name) {
+        state.sessionFilter = 'all';
+      }
+      state.chatFilter = 'all';
+      document.querySelectorAll('.filter-pill').forEach((b) => b.classList.toggle('active', b.dataset.chatFilter === 'all'));
+      refilterTickets();
+      selectTicket(tk.id, false);
+    }
+  }
+
+  function renderSingleChatRadar() {
+    const tid = state.activeTicketId;
+    const r = tid ? state.radarMap[tid] : null;
+    const extractBar = $('radarExtractBar');
+    const chipsEl = $('radarExtractChips');
+    const draftBar = $('radarDraftBar');
+
+    if (!extractBar || !draftBar) return;
+
+    const hasExtracted = Boolean(r && Array.isArray(r.extracted) && r.extracted.length > 0);
+    const showExtract = Boolean(r && (hasExtracted || r.needs_reply));
+    extractBar.classList.toggle('hidden', !showExtract);
+    if (showExtract && chipsEl) {
+      chipsEl.innerHTML = hasExtracted
+        ? r.extracted
+            .map(
+              (it) =>
+                `<button type="button" class="radar-data-chip" data-radar-copy="${esc(it.value)}" title="Clique para copiar">📋 <em>${esc(it.label)}:</em> <strong>${esc(it.value)}</strong></button>`
+            )
+            .join('')
+        : `<span class="ticket-radar-badge ${r.urgency === 'urgent' ? 'urg-urgent' : r.urgency === 'warn' ? 'urg-warn' : 'urg-normal'}">${esc(r.cat_icon || '⚡')} ${esc(r.category || 'Atenção')}</span><span class="ticket-radar-sum">${esc(r.summary || '')}</span>`;
+      chipsEl.querySelectorAll('[data-radar-copy]').forEach((chip) => {
+        chip.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(chip.dataset.radarCopy || '');
+            toast(`📋 Copiado: ${chip.dataset.radarCopy}`);
+          } catch {}
+        });
+      });
+      $('btnRadarPin')?.classList.toggle('hidden', !r.pin_suggestion && !r.summary);
+      $('btnRadarDismiss')?.classList.toggle('hidden', !r.needs_reply);
+    }
+
+    const calm = Boolean(tid && state.radarCalmTone[tid]);
+    const draftTxt = r ? (calm ? r.draft_calm || r.draft_normal : r.draft_normal || r.draft_calm) : '';
+    const dismissed = Boolean(r && state.radarDraftDismissed[tid] === (r.last_msg_wa_id || '1'));
+    const showDraft = Boolean(r && r.needs_reply && draftTxt && !dismissed);
+    draftBar.classList.toggle('hidden', !showDraft);
+    if (showDraft) {
+      if ($('radarDraftText')) $('radarDraftText').textContent = draftTxt;
+      const ruleEl = $('radarDraftRule');
+      if (ruleEl) {
+        ruleEl.textContent = r.condo_rule_matched ? `📖 ${r.condo_rule_matched}` : '';
+        ruleEl.classList.toggle('hidden', !r.condo_rule_matched);
+      }
+      if ($('btnRadarToggleTone')) {
+        $('btnRadarToggleTone').textContent = calm ? '↩️ Versão padrão' : '🕊️ Mais diplomática';
+        $('btnRadarToggleTone').classList.toggle('hidden', !(r.draft_calm && r.draft_normal && r.draft_calm !== r.draft_normal));
+      }
+    }
+  }
+
+  function openPinFromRadar(ticketId) {
+    const r = state.radarMap[ticketId];
+    if (!ticketId) return;
+    openPinModalManual();
+    state.pinDraft.selectedTicketIds.add(Number(ticketId));
+    setPinDraftPriority(r?.urgency === 'urgent' ? 'urgent' : r?.urgency === 'warn' ? 'warn' : 'normal');
+    if ($('pinNoteInput') && (r?.pin_suggestion || r?.summary)) {
+      $('pinNoteInput').value = r.pin_suggestion || r.summary;
+    }
+    syncPinTargetUI();
+  }
+
+  async function dismissRadarForTicket(ticketId) {
+    if (!ticketId) return;
+    try {
+      const res = await api('/api/copilot/radar/dismiss', 'POST', { ticketId });
+      if (res.radar) state.radarMap[ticketId] = res.radar;
+      renderRadarUI();
+      renderTicketsList();
+      if (state.activeTicketId === ticketId) renderSingleChatRadar();
+      if (state.splitMode) renderSplitPanes(false);
+      toast('✓ Conversa marcada sem pendência no Radar.');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  async function runManualRadarForTicket(ticketId, btnEl = null) {
+    if (!ticketId) return;
+    const origTxt = btnEl?.textContent || '';
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = '⏳';
+    }
+    toast('⚡ Radar IA analisando a conversa...');
+    try {
+      const res = await api('/api/copilot/radar/analyze', 'POST', { ticketId });
+      if (res.radar) {
+        delete state.radarDraftDismissed[ticketId];
+        state.radarMap[ticketId] = res.radar;
+      }
+      renderRadarUI();
+      renderTicketsList();
+      if (state.activeTicketId === ticketId) renderSingleChatRadar();
+      if (state.splitMode) renderSplitPanes(false);
+      toast(res.radar?.needs_reply ? `⚡ Radar pronto: ${res.radar.category}!` : '✅ Conversa sem pendências no Radar.');
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = origTxt;
+      }
+    }
+  }
+
+  async function runRadarScanUnread(btnEl = null) {
+    const origTxt = btnEl?.textContent || '';
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = '⏳ Varrendo...';
+    }
+    toast('⚡ Radar IA analisando conversas pendentes...');
+    try {
+      const res = await api('/api/copilot/radar/scan-unread', 'POST', { limit: 6 });
+      (res.items || []).forEach((r) => {
+        if (r && r.ticket_id) state.radarMap[Number(r.ticket_id)] = r;
+      });
+      renderRadarUI();
+      refilterTickets();
+      if (state.activeTicketId) renderSingleChatRadar();
+      if (state.splitMode) renderSplitPanes(false);
+      const msg =
+        res.scanned === 0
+          ? '✅ Nenhuma conversa aguardando resposta encontrada.'
+          : `⚡ Varredura concluída: ${res.scanned} analisada(s), ${res.waitingCount} aguardando resposta!`;
+      if ($('copScanResult')) {
+        $('copScanResult').textContent = msg;
+        $('copScanResult').classList.remove('hidden');
+      }
+      toast(msg);
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = origTxt;
+      }
+    }
+  }
+
+  $('btnTopRadar')?.addEventListener('click', () => {
+    switchView('inbox');
+    if (state.splitMode) {
+      const first = getWaitingRadarTickets()[0];
+      if (first) jumpToTicketFromRadar(first.ticket.id);
+      return;
+    }
+    state.chatFilter = state.chatFilter === 'waiting' ? 'all' : 'waiting';
+    document.querySelectorAll('.filter-pill').forEach((b) => b.classList.toggle('active', b.dataset.chatFilter === state.chatFilter));
+    refilterTickets();
+    renderRadarUI();
+  });
+  $('btnRadarScanBar')?.addEventListener('click', (e) => runRadarScanUnread(e.currentTarget));
+  $('btnCopScanRadar')?.addEventListener('click', (e) => runRadarScanUnread(e.currentTarget));
+  $('btnChatAiRadar')?.addEventListener('click', (e) => {
+    if (state.activeTicketId) runManualRadarForTicket(state.activeTicketId, e.currentTarget);
+  });
+  $('btnRadarPin')?.addEventListener('click', () => {
+    if (state.activeTicketId) openPinFromRadar(state.activeTicketId);
+  });
+  $('btnRadarDismiss')?.addEventListener('click', () => {
+    if (state.activeTicketId) dismissRadarForTicket(state.activeTicketId);
+  });
+  $('btnRadarUseDraft')?.addEventListener('click', () => {
+    const tid = state.activeTicketId;
+    const r = tid ? state.radarMap[tid] : null;
+    if (!r) return;
+    const calm = Boolean(state.radarCalmTone[tid]);
+    const txt = calm ? r.draft_calm || r.draft_normal : r.draft_normal || r.draft_calm;
+    if (txt && $('chatInput')) {
+      $('chatInput').value = txt;
+      $('chatInput').focus();
+      toast('✨ Resposta inserida! Revise e aperte Enter para enviar.');
+    }
+  });
+  $('btnRadarToggleTone')?.addEventListener('click', () => {
+    if (!state.activeTicketId) return;
+    state.radarCalmTone[state.activeTicketId] = !state.radarCalmTone[state.activeTicketId];
+    renderSingleChatRadar();
+  });
+  $('btnRadarRefresh')?.addEventListener('click', (e) => {
+    if (state.activeTicketId) runManualRadarForTicket(state.activeTicketId, e.currentTarget);
+  });
+  $('btnRadarCloseDraft')?.addEventListener('click', () => {
+    const tid = state.activeTicketId;
+    const r = tid ? state.radarMap[tid] : null;
+    if (tid && r) state.radarDraftDismissed[tid] = r.last_msg_wa_id || '1';
+    renderSingleChatRadar();
+  });
+
+  // Live wait-minute ticker every 30s when there are chats waiting in Radar
+  setInterval(() => {
+    if (getWaitingRadarTickets().length > 0) {
+      renderRadarUI();
+      if (!state.splitMode) renderTicketsList();
+      else renderSplitListsOnly();
+    }
+  }, 30000);
 
   // --- GLOBAL CONTROLS ---
   function fmtBytesMB(b) {

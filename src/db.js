@@ -243,6 +243,27 @@ db.exec(`
     updated_by TEXT NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS ticket_radar (
+    ticket_id INTEGER PRIMARY KEY,
+    needs_reply INTEGER NOT NULL DEFAULT 0,
+    urgency TEXT NOT NULL DEFAULT 'normal',
+    category TEXT NOT NULL DEFAULT '',
+    cat_icon TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    extracted_json TEXT NOT NULL DEFAULT '[]',
+    draft_normal TEXT NOT NULL DEFAULT '',
+    draft_calm TEXT NOT NULL DEFAULT '',
+    condo_rule_matched TEXT NOT NULL DEFAULT '',
+    pin_suggestion TEXT NOT NULL DEFAULT '',
+    waiting_since INTEGER NOT NULL DEFAULT 0,
+    last_msg_wa_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'ready',
+    provider TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY(ticket_id) REFERENCES tickets(id) ON DELETE CASCADE
+  );
+  CREATE INDEX IF NOT EXISTS idx_ticket_radar_waiting ON ticket_radar(needs_reply, urgency, waiting_since);
 `);
 
 // --- Lightweight migrations (safe to run on every boot) ---
@@ -1538,6 +1559,200 @@ function setAiCache(cacheKey, kind, resultObj, provider = '') {
   ).run(String(cacheKey), String(kind || ''), JSON.stringify(resultObj || {}), String(provider || ''), Date.now());
 }
 
+function getAiCacheBatch(waIds = []) {
+  const clean = Array.from(new Set((waIds || []).map((id) => String(id || '').trim()).filter(Boolean))).slice(0, 120);
+  if (!clean.length) return {};
+  const keys = [];
+  for (const id of clean) {
+    keys.push(`transcribe:${id}`, `photo:${id}`);
+  }
+  const placeholders = keys.map(() => '?').join(',');
+  const rows = db.prepare(`SELECT cache_key, kind, result_json, provider FROM ai_cache WHERE cache_key IN (${placeholders})`).all(...keys);
+  const out = {};
+  for (const row of rows) {
+    const colon = row.cache_key.indexOf(':');
+    if (colon < 0) continue;
+    const waId = row.cache_key.slice(colon + 1);
+    try {
+      const parsed = JSON.parse(row.result_json || '{}');
+      out[waId] = { ...parsed, kind: row.kind, provider: row.provider, cached: true };
+    } catch {}
+  }
+  return out;
+}
+
+// --- Radar Inteligente de Atendimento (Antecipação & Escudo Sem Resposta) ---
+const VALID_RADAR_URGENCIES = new Set(['urgent', 'warn', 'normal', 'none']);
+
+function parseRadarRow(row) {
+  if (!row) return null;
+  let extracted = [];
+  try {
+    const parsed = JSON.parse(row.extracted_json || '[]');
+    if (Array.isArray(parsed)) extracted = parsed;
+  } catch {}
+  return {
+    ticket_id: Number(row.ticket_id),
+    needs_reply: Boolean(row.needs_reply),
+    urgency: VALID_RADAR_URGENCIES.has(row.urgency) ? row.urgency : 'normal',
+    category: String(row.category || ''),
+    cat_icon: String(row.cat_icon || ''),
+    summary: String(row.summary || ''),
+    extracted,
+    draft_normal: String(row.draft_normal || ''),
+    draft_calm: String(row.draft_calm || ''),
+    condo_rule_matched: String(row.condo_rule_matched || ''),
+    pin_suggestion: String(row.pin_suggestion || ''),
+    waiting_since: Number(row.waiting_since || 0),
+    last_msg_wa_id: String(row.last_msg_wa_id || ''),
+    status: String(row.status || 'ready'),
+    provider: String(row.provider || ''),
+    updated_at: Number(row.updated_at || 0),
+  };
+}
+
+function getTicketRadar(ticketId) {
+  const row = db.prepare('SELECT * FROM ticket_radar WHERE ticket_id = ?').get(Number(ticketId));
+  return parseRadarRow(row);
+}
+
+function listTicketRadars(limit = 300) {
+  const cutoff = Date.now() - 48 * 60 * 60 * 1000;
+  const rows = db
+    .prepare(
+      `SELECT r.* FROM ticket_radar r
+       INNER JOIN tickets t ON t.id = r.ticket_id
+       WHERE r.needs_reply = 1 OR r.status = 'analyzing' OR r.updated_at >= ?
+       ORDER BY r.needs_reply DESC,
+         CASE r.urgency WHEN 'urgent' THEN 0 WHEN 'warn' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC,
+         r.waiting_since ASC
+       LIMIT ?`
+    )
+    .all(cutoff, Math.min(500, Math.max(10, Number(limit) || 300)));
+  return rows.map(parseRadarRow).filter(Boolean);
+}
+
+function upsertTicketRadar(ticketId, data = {}) {
+  const tid = Number(ticketId);
+  if (!tid) return null;
+  const cur = getTicketRadar(tid);
+  const now = Date.now();
+  const needsReply = data.needs_reply !== undefined ? (data.needs_reply ? 1 : 0) : cur?.needs_reply ? 1 : 0;
+  const urgency = VALID_RADAR_URGENCIES.has(data.urgency) ? data.urgency : needsReply ? cur?.urgency || 'normal' : 'none';
+  const extracted = Array.isArray(data.extracted)
+    ? data.extracted
+        .filter((x) => x && x.label && x.value)
+        .slice(0, 8)
+        .map((x) => ({ label: String(x.label).slice(0, 40), value: String(x.value).slice(0, 120) }))
+    : cur?.extracted || [];
+  const waitingSince =
+    data.waiting_since !== undefined
+      ? Number(data.waiting_since || 0)
+      : needsReply
+        ? cur?.waiting_since || now
+        : 0;
+
+  db.prepare(
+    `INSERT INTO ticket_radar (
+       ticket_id, needs_reply, urgency, category, cat_icon, summary, extracted_json,
+       draft_normal, draft_calm, condo_rule_matched, pin_suggestion,
+       waiting_since, last_msg_wa_id, status, provider, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(ticket_id) DO UPDATE SET
+       needs_reply = excluded.needs_reply,
+       urgency = excluded.urgency,
+       category = excluded.category,
+       cat_icon = excluded.cat_icon,
+       summary = excluded.summary,
+       extracted_json = excluded.extracted_json,
+       draft_normal = excluded.draft_normal,
+       draft_calm = excluded.draft_calm,
+       condo_rule_matched = excluded.condo_rule_matched,
+       pin_suggestion = excluded.pin_suggestion,
+       waiting_since = excluded.waiting_since,
+       last_msg_wa_id = excluded.last_msg_wa_id,
+       status = excluded.status,
+       provider = excluded.provider,
+       updated_at = excluded.updated_at`
+  ).run(
+    tid,
+    needsReply,
+    urgency,
+    String(data.category !== undefined ? data.category : cur?.category || '').slice(0, 40),
+    String(data.cat_icon !== undefined ? data.cat_icon : cur?.cat_icon || '').slice(0, 12),
+    String(data.summary !== undefined ? data.summary : cur?.summary || '').slice(0, 220),
+    JSON.stringify(extracted),
+    String(data.draft_normal !== undefined ? data.draft_normal : cur?.draft_normal || '').slice(0, 900),
+    String(data.draft_calm !== undefined ? data.draft_calm : cur?.draft_calm || '').slice(0, 900),
+    String(data.condo_rule_matched !== undefined ? data.condo_rule_matched : cur?.condo_rule_matched || '').slice(0, 120),
+    String(data.pin_suggestion !== undefined ? data.pin_suggestion : cur?.pin_suggestion || '').slice(0, 220),
+    waitingSince,
+    String(data.last_msg_wa_id !== undefined ? data.last_msg_wa_id : cur?.last_msg_wa_id || '').slice(0, 180),
+    String(data.status || 'ready').slice(0, 24),
+    String(data.provider !== undefined ? data.provider : cur?.provider || '').slice(0, 24),
+    now
+  );
+  return getTicketRadar(tid);
+}
+
+function markTicketRadarAnswered(ticketId) {
+  const tid = Number(ticketId);
+  const cur = getTicketRadar(tid);
+  if (!cur) return null;
+  return upsertTicketRadar(tid, {
+    needs_reply: false,
+    urgency: 'none',
+    category: 'Respondida',
+    cat_icon: '✅',
+    summary: 'Respondida pela portaria',
+    draft_normal: '',
+    draft_calm: '',
+    waiting_since: 0,
+    status: 'answered',
+  });
+}
+
+function dismissTicketRadar(ticketId) {
+  const tid = Number(ticketId);
+  if (!tid) return null;
+  return upsertTicketRadar(tid, {
+    needs_reply: false,
+    urgency: 'none',
+    category: 'Sem pendência',
+    cat_icon: '✅',
+    summary: 'Marcada sem pendência pelo operador',
+    draft_normal: '',
+    draft_calm: '',
+    waiting_since: 0,
+    status: 'dismissed',
+  });
+}
+
+function listUnansweredCandidateTickets({ ignoreGroups = true, limit = 8 } = {}) {
+  const maxRows = Math.min(20, Math.max(1, Number(limit) || 8));
+  const groupWhere = ignoreGroups ? 'AND t.is_group = 0' : '';
+  return db
+    .prepare(
+      `SELECT t.*, COALESCE(sc.label, t.session_name) AS session_label
+       FROM tickets t
+       LEFT JOIN session_configs sc ON sc.session_name = t.session_name
+       WHERE t.chat_id NOT LIKE '%@newsletter'
+         AND t.chat_id NOT LIKE '%@broadcast'
+         AND t.chat_id NOT LIKE '%@bot'
+         AND NOT (t.is_group = 1 AND COALESCE(sc.ignore_groups, 1) = 1)
+         ${groupWhere}
+         AND EXISTS (
+           SELECT 1 FROM messages m
+           WHERE m.ticket_id = t.id AND m.deleted = 0
+             AND m.id = (SELECT MAX(m2.id) FROM messages m2 WHERE m2.ticket_id = t.id AND m2.deleted = 0)
+             AND m.from_me = 0
+         )
+       ORDER BY t.unread_count DESC, t.last_message_at DESC
+       LIMIT ?`
+    )
+    .all(maxRows);
+}
+
 function listCondoRules() {
   return db.prepare('SELECT * FROM condo_rules ORDER BY name COLLATE NOCASE ASC, id ASC').all();
 }
@@ -2081,6 +2296,13 @@ module.exports = {
   deleteAuditLog,
   getAiCache,
   setAiCache,
+  getAiCacheBatch,
+  getTicketRadar,
+  listTicketRadars,
+  upsertTicketRadar,
+  markTicketRadarAnswered,
+  dismissTicketRadar,
+  listUnansweredCandidateTickets,
   listCondoRules,
   getCondoRuleById,
   upsertCondoRule,

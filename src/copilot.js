@@ -18,7 +18,61 @@ const DEFAULT_FEATURES = {
   shiftSummary: true,
   ask: true,
   readPhoto: false, // Off by default for privacy on free cloud tiers
+  radar: true,
+  radarDraft: true,
+  radarAutoAudio: true,
+  radarIgnoreGroups: true,
 };
+
+function stripDiacritics(s) {
+  return String(s || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+function isPureClosingText(rawText) {
+  const raw = String(rawText || '').trim();
+  if (!raw) return true;
+  if (raw.includes('?')) return false;
+  if (raw.length > 52) return false;
+  if (/^\[(figurinha|sticker|reação|reacao)\]$/i.test(raw)) return true;
+  // Pure thumbs-up / prayer / check / clap emojis
+  const strippedEmoji = raw.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F\s!.,;:~-]+/gu, '');
+  if (!strippedEmoji) return true;
+  const norm = stripDiacritics(raw)
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F]/gu, ' ')
+    .replace(/[!.,;:~-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!norm) return true;
+  const token =
+    '(?:ok+|okay|blz|beleza|obrigad[oa]|muito obrigad[oa]|mt obrigad[oa]|obg+|obgd|vlw|valeu|show|top+|perfeito|combinado|certo|certinho|entendi|entendido|ta bom|ta bem|tudo bem|tudo certo|de acordo|gratidao|agradeco|brigad[oa]|tmj|maravilha|otim[oa]|excelente|massa|fechou|tranquilo|disponha|igualmente|amem|sim|pode deixar|de nada|pelo retorno|pela ajuda|pela atencao|pelo atendimento|bom trabalho|bom plantao|bom descanso|boa noite|bom dia|boa tarde|abracos?|abraco|abs|portaria|pessoal|equipe|amigo|amiga|querido|querida)';
+  const closingRe = new RegExp(`^${token}(?:\\s+${token}){0,4}$`);
+  return closingRe.test(norm);
+}
+
+function mapRadarCategory(rawCategory, urgency, needsReply) {
+  if (!needsReply) return { category: 'Sem pendência', cat_icon: '✅' };
+  const norm = stripDiacritics(rawCategory || '');
+  if (urgency === 'urgent' || /urgen|emergen|preso|travad|incendi|invas|seguranc/.test(norm)) {
+    return { category: 'Urgente', cat_icon: '🚨' };
+  }
+  if (/acess|visit|uber|prestador|liberac|portao|garagem|veiculo|entrada/.test(norm)) {
+    return { category: 'Acesso', cat_icon: '🚗' };
+  }
+  if (/encomen|entreg|correio|pacote|ifood|mercado|correspond/.test(norm)) {
+    return { category: 'Encomenda', cat_icon: '📦' };
+  }
+  if (/manutenc|ocorr|barulh|vazam|elevador|interfone|camera|defeit|reclam|quebr/.test(norm)) {
+    return { category: 'Ocorrência', cat_icon: '🔧' };
+  }
+  if (/cadast|tag|controle|biometri|chave|facial/.test(norm)) {
+    return { category: 'Cadastro', cat_icon: '🔑' };
+  }
+  return { category: 'Dúvida', cat_icon: '❓' };
+}
 
 function isAllowedAiUrl(rawUrl) {
   let u;
@@ -223,6 +277,9 @@ class CopilotService {
       groqApiKey: String(saved.groqApiKey || process.env.WPP_GROQ_API_KEY || '').trim(),
       geminiModel,
       groqModel: String(saved.groqModel || 'auto').trim() || 'auto',
+      radarUrgentMin: Math.min(60, Math.max(1, Number(saved.radarUrgentMin) || 2)),
+      radarNormalMin: Math.min(120, Math.max(1, Number(saved.radarNormalMin) || 5)),
+      radarDebounceSec: Math.min(20, Math.max(3, Number(saved.radarDebounceSec) || 8)),
       features: { ...DEFAULT_FEATURES, ...(saved.features || {}) },
     };
   }
@@ -248,6 +305,15 @@ class CopilotService {
     }
     if (patch.groqModel !== undefined && String(patch.groqModel).trim()) {
       next.groqModel = String(patch.groqModel).trim().slice(0, 80);
+    }
+    if (patch.radarUrgentMin !== undefined) {
+      next.radarUrgentMin = Math.min(60, Math.max(1, Number(patch.radarUrgentMin) || 2));
+    }
+    if (patch.radarNormalMin !== undefined) {
+      next.radarNormalMin = Math.min(120, Math.max(1, Number(patch.radarNormalMin) || 5));
+    }
+    if (patch.radarDebounceSec !== undefined) {
+      next.radarDebounceSec = Math.min(20, Math.max(3, Number(patch.radarDebounceSec) || 8));
     }
     if (patch.features && typeof patch.features === 'object') {
       for (const key of Object.keys(DEFAULT_FEATURES)) {
@@ -275,6 +341,9 @@ class CopilotService {
       hasGroqKey,
       geminiModel: this.config.geminiModel,
       groqModel: this.config.groqModel,
+      radarUrgentMin: this.config.radarUrgentMin,
+      radarNormalMin: this.config.radarNormalMin,
+      radarDebounceSec: this.config.radarDebounceSec,
       features: { ...this.config.features },
     };
   }
@@ -1103,10 +1172,148 @@ Priorize sempre as REGRAS INTERNAS DOS CONDOMÍNIOS fornecidas abaixo. Se a regr
     });
     return { answer: text.trim(), provider };
   }
+
+  async analyzeTicketRadar({ contactName = 'Contato', sessionLabel = '', messages = [], condoRules = [], audioTranscript = '' }) {
+    this.ensureFeatureReady('radar');
+    const valid = (messages || []).filter((m) => !m.deleted);
+    if (!valid.length) {
+      return {
+        needs_reply: false,
+        urgency: 'none',
+        category: 'Sem pendência',
+        cat_icon: '✅',
+        summary: 'Sem mensagens recentes.',
+        extracted: [],
+        draft_normal: '',
+        draft_calm: '',
+        condo_rule_matched: '',
+        pin_suggestion: '',
+        waiting_since: 0,
+        last_msg_wa_id: '',
+        provider: 'local',
+      };
+    }
+
+    const latest = valid[valid.length - 1];
+    if (latest.from_me) {
+      return {
+        needs_reply: false,
+        urgency: 'none',
+        category: 'Respondida',
+        cat_icon: '✅',
+        summary: 'Respondida pela portaria',
+        extracted: [],
+        draft_normal: '',
+        draft_calm: '',
+        condo_rule_matched: '',
+        pin_suggestion: '',
+        waiting_since: 0,
+        last_msg_wa_id: String(latest.wa_id || ''),
+        provider: 'local',
+      };
+    }
+
+    // Collect the unanswered incoming burst since the last outgoing reply
+    let lastOutIdx = -1;
+    for (let i = valid.length - 1; i >= 0; i -= 1) {
+      if (valid[i].from_me) {
+        lastOutIdx = i;
+        break;
+      }
+    }
+    const burst = valid.slice(lastOutIdx + 1);
+    const waitingSince = Number(burst[0]?.timestamp || latest.timestamp || Date.now());
+    const lastOutMsg = lastOutIdx >= 0 ? valid[lastOutIdx] : null;
+    const hasRecentPortariaReply =
+      Boolean(lastOutMsg) && Date.now() - Number(lastOutMsg.timestamp || 0) < 12 * 60 * 60 * 1000;
+
+    // Zero-cost local filter: skip AI call for pure closing/thank-you messages after portaria already replied!
+    const hasMediaInBurst = burst.some(
+      (m) =>
+        Boolean(m.media_url) &&
+        !['sticker'].includes(String(m.type || '').toLowerCase()) &&
+        !/^\[(figurinha|reação|reacao)\]$/i.test(String(m.body || '').trim())
+    );
+    if (hasRecentPortariaReply && !hasMediaInBurst && !audioTranscript && burst.every((m) => isPureClosingText(m.body))) {
+      return {
+        needs_reply: false,
+        urgency: 'none',
+        category: 'Sem pendência',
+        cat_icon: '✅',
+        summary: 'Agradecimento / encerramento — sem pendência.',
+        extracted: [],
+        draft_normal: '',
+        draft_calm: '',
+        condo_rule_matched: '',
+        pin_suggestion: '',
+        waiting_since: 0,
+        last_msg_wa_id: String(latest.wa_id || ''),
+        provider: 'local',
+      };
+    }
+
+    const convo = formatConversationTranscript(valid.slice(-14), contactName);
+    const rulesText = formatCondoRulesBlock(condoRules);
+    const wantDraft = this.config.features.radarDraft !== false;
+    const audioExtra = audioTranscript ? `\nTRANSCRIÇÃO DO ÁUDIO MAIS RECENTE ENVIADO PELO CONTATO:\n"${audioTranscript}"\n` : '';
+
+    const { text, provider } = await this.runTextWithFallback({
+      systemPrompt: `Você é o Radar Inteligente de Antecipação da Portaria Remota 24h (Fox Protege).
+Você analisa conversas nos bastidores para classificar urgência, identificar se há pergunta/solicitação sem resposta e preparar um rascunho de resposta para o operador humano revisar (NUNCA envia sozinho).
+Retorne EXCLUSIVAMENTE um JSON válido em português do Brasil.`,
+      userPrompt: `Analise esta conversa de "${contactName}" (Conta: ${sessionLabel || 'Portaria'}):
+${convo}${audioExtra}${rulesText}
+
+Retorne EXATAMENTE este JSON:
+{
+  "needs_reply": true ou false (false apenas se a última mensagem for puro agradecimento/ok/encerramento sem nada pendente),
+  "urgency": "urgent" (portão travado, pessoa presa, emergência, reclamação grave) | "warn" (liberação de acesso/visitante/prestador/encomenda imediata) | "normal" (dúvida/cadastro/geral) | "none" (se needs_reply=false),
+  "category": "Urgente" | "Acesso" | "Encomenda" | "Ocorrência" | "Cadastro" | "Dúvida" | "Sem pendência",
+  "summary": "Resumo objetivo em 1 frase curta (máx 90 caracteres) do que o contato pediu/informou",
+  "extracted": [{ "label": "Placa / Nome / Bloco / Apto / Condomínio / Empresa", "value": "valor exato encontrado" }],
+  "condo_rule_matched": "Nome exato do condomínio do manual aplicado (ou vazio se nenhum)",
+  "draft_normal": "${wantDraft ? 'Sugestão de resposta pronta, cordial e objetiva em até 3 frases curtas (vazio se needs_reply=false)' : ''}",
+  "draft_calm": "${wantDraft ? 'Versão extra empática e diplomática da resposta (vazio se needs_reply=false)' : ''}",
+  "pin_suggestion": "Nota curta (máx 110 chars) para o Balão de Plantão caso haja pendência futura, ou vazio"
+}
+Regras: não invente dados; se faltar dado para liberação (nome completo, documento ou bloco/apto), peça gentilmente no draft.`,
+      temperature: 0.15,
+      jsonMode: true,
+    });
+
+    const parsed = extractJsonLoose(text) || {};
+    const needsReply = parsed.needs_reply !== false;
+    const rawUrg = String(parsed.urgency || (needsReply ? 'normal' : 'none')).toLowerCase();
+    const urgency = !needsReply ? 'none' : ['urgent', 'warn', 'normal'].includes(rawUrg) ? rawUrg : 'normal';
+    const mapped = mapRadarCategory(parsed.category, urgency, needsReply);
+    const cleanStr = (v, max = 900) => String(v || '').replace(/^["']|["']$/g, '').trim().slice(0, max);
+
+    return {
+      needs_reply: needsReply,
+      urgency,
+      category: mapped.category,
+      cat_icon: mapped.cat_icon,
+      summary: cleanStr(parsed.summary, 180) || (needsReply ? 'Mensagem aguardando atendimento.' : 'Sem pendência.'),
+      extracted: Array.isArray(parsed.extracted)
+        ? parsed.extracted
+            .filter((x) => x && x.label && x.value)
+            .slice(0, 8)
+            .map((x) => ({ label: String(x.label).slice(0, 40), value: String(x.value).slice(0, 120) }))
+        : [],
+      draft_normal: wantDraft && needsReply ? cleanStr(parsed.draft_normal, 850) : '',
+      draft_calm: wantDraft && needsReply ? cleanStr(parsed.draft_calm, 850) : '',
+      condo_rule_matched: cleanStr(parsed.condo_rule_matched, 100),
+      pin_suggestion: needsReply ? cleanStr(parsed.pin_suggestion, 200) : '',
+      waiting_since: needsReply ? waitingSince : 0,
+      last_msg_wa_id: String(latest.wa_id || ''),
+      provider,
+    };
+  }
 }
 
 module.exports = {
   CopilotService,
   DEFAULT_FEATURES,
   isAllowedAiUrl,
+  isPureClosingText,
 };

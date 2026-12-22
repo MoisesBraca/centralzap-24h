@@ -215,6 +215,10 @@
             <span>📌</span>
             <span>Plantão</span>
           </button>
+          <button id="btnTopRadar" type="button" class="btn top-radar-btn hidden" title="Conversas aguardando resposta detectadas pelo Radar IA — clique para filtrar">
+            <span>⏰</span>
+            <span id="topRadarLabel">0 sem resposta</span>
+          </button>
           <button id="btnTopCopilot" type="button" class="btn top-ai-btn" title="Copiloto Interno de IA (R$ 0/mês — Transcrição, Sugestão, Manual e Ocorrências)">
             <span>✨</span>
             <span>Copiloto</span>
@@ -257,6 +261,13 @@
         <button id="btnNewManualPin" type="button" class="pin-add-btn" title="Fixar um recado de plantão no topo para todos os operadores">+ Recado</button>
       </div>
 
+      <!-- FAIXA FINA RADAR IA: FILA DE PERGUNTAS SEM RESPOSTA (AUTO-OCULTA QUANDO ZERADA) -->
+      <div id="radarBar" class="radar-bar hidden" aria-label="Radar de conversas aguardando resposta">
+        <span class="radar-bar-tag">⚡ Sem resposta</span>
+        <div id="radarBarPills" class="radar-pills-scroll"></div>
+        <button id="btnRadarScanBar" type="button" class="radar-scan-btn" title="Analisar agora as conversas não respondidas com o Copiloto IA">↻ Varrer</button>
+      </div>
+
       <!-- BALÃO FLUTUANTE / GAVETA DO PLANTÃO (POR CIMA DO SISTEMA) -->
       <div id="pinOverlay" class="pin-overlay hidden" role="dialog" aria-label="Detalhes do balão de plantão">
         <div id="pinOverlayContent"></div>
@@ -292,6 +303,7 @@
               <div class="filter-pills">
                 <button class="filter-pill active" data-chat-filter="all">Todas</button>
                 <button class="filter-pill" data-chat-filter="unread">Não lidas <span id="unreadFilterCount" class="pill-mini-count hidden">0</span></button>
+                <button class="filter-pill radar-filter-pill" data-chat-filter="waiting">⏰ Sem resposta <span id="waitingFilterCount" class="pill-mini-count warn hidden">0</span></button>
                 <button class="filter-pill" data-chat-filter="direct">Individuais</button>
                 <button class="filter-pill" data-chat-filter="groups">Grupos</button>
                 <button class="filter-pill" data-chat-filter="contacts">Contatos <span id="contactsFilterCount" class="pill-mini-count hidden">0</span></button>
@@ -333,10 +345,21 @@
                   </div>
                 </div>
                 <div class="row-gap">
+                  <button id="btnChatAiRadar" type="button" class="btn chat-radar-btn sm hidden" title="Analisar esta conversa no Radar IA (extrai placa/dados e prepara resposta)">⚡ Radar</button>
                   <button id="btnChatAiSummary" type="button" class="btn chat-ai-btn sm hidden" title="Resumir conversa ou gerar relatório formal de ocorrência (Copiloto IA)">✨ Resumir</button>
                   <button id="btnSyncMsgs" class="btn icon-btn sm-icon" title="Sincronizar mensagens desta conversa">
                     <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
                   </button>
+                </div>
+              </div>
+
+              <!-- DADOS DETECTADOS PELO RADAR IA (CLIQUE PARA COPIAR) -->
+              <div id="radarExtractBar" class="radar-extract-bar hidden">
+                <span class="radar-extract-lbl">✨ Dados:</span>
+                <div id="radarExtractChips" class="radar-extract-chips"></div>
+                <div class="radar-extract-actions">
+                  <button id="btnRadarPin" type="button" class="radar-mini-btn pin" title="Enviar resumo sugerido para o Balão de Plantão">📌 Plantão</button>
+                  <button id="btnRadarDismiss" type="button" class="radar-mini-btn ok" title="Marcar esta conversa como sem pendência no Radar">✓ Sem pendência</button>
                 </div>
               </div>
 
@@ -370,6 +393,24 @@
                 <div class="row-gap">
                   <button id="btnSelectPin" type="button" class="btn pin-action-btn sm">📌 Plantão</button>
                   <button id="btnSelectForward" class="btn primary sm">Encaminhar →</button>
+                </div>
+              </div>
+
+              <!-- RESPOSTA PRÉ-PREPARADA PELO RADAR IA (NUNCA ENVIA SOZINHA) -->
+              <div id="radarDraftBar" class="radar-draft-bar hidden">
+                <div class="radar-draft-head">
+                  <div class="row-gap" style="min-width:0;flex-wrap:wrap">
+                    <span class="radar-draft-title">✨ Resposta preparada pela IA</span>
+                    <span id="radarDraftRule" class="radar-rule-pill hidden"></span>
+                  </div>
+                  <span class="radar-draft-safe">Revise antes de enviar</span>
+                </div>
+                <div id="radarDraftText" class="radar-draft-text"></div>
+                <div class="radar-draft-actions">
+                  <button id="btnRadarUseDraft" type="button" class="btn primary sm">✓ Usar no campo</button>
+                  <button id="btnRadarToggleTone" type="button" class="btn secondary sm">🕊️ Mais diplomática</button>
+                  <button id="btnRadarRefresh" type="button" class="btn ghost sm" title="Reanalisar conversa com a IA">↻ Atualizar</button>
+                  <button id="btnRadarCloseDraft" type="button" class="btn ghost sm" title="Ocultar sugestão">✕</button>
                 </div>
               </div>
 
@@ -1154,6 +1195,16 @@
         <div class="row-gap mt-8" style="justify-content:flex-end">
           <button id="btnCopyShiftBulletin" type="button" class="btn secondary sm hidden">📋 Copiar Boletim</button>
         </div>
+
+        <hr />
+        <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap">
+          <div>
+            <strong style="font-size:13px">⚡ Radar de Conversas Sem Resposta</strong>
+            <div class="mono">Analisa agora as últimas conversas pendentes, classifica urgência e deixa as respostas prontas.</div>
+          </div>
+          <button id="btnCopScanRadar" type="button" class="btn primary sm">⚡ Varrer Pendentes Agora</button>
+        </div>
+        <div id="copScanResult" class="mono mt-8 hidden"></div>
       </div>
 
       <!-- TAB 2: MANUAL INTELIGENTE DOS CONDOMÍNIOS -->
@@ -1220,6 +1271,24 @@
           <label class="check-row"><input id="copFeatShift" type="checkbox" checked /> <span>Boletim de troca de turno</span></label>
           <label class="check-row"><input id="copFeatAsk" type="checkbox" checked /> <span>Consultar regras de condomínio</span></label>
           <label class="check-row"><input id="copFeatReadPhoto" type="checkbox" /> <span>Ler fotos (placa/encomenda — opcional)</span></label>
+        </div>
+
+        <div class="perm-section-head">Radar de Antecipação Automático (Nos Bastidores — R$ 0)</div>
+        <div class="cop-feat-grid">
+          <label class="check-row"><input id="copFeatRadar" type="checkbox" checked /> <span>Ativar Radar "Sem Resposta" + Classificação</span></label>
+          <label class="check-row"><input id="copFeatRadarDraft" type="checkbox" checked /> <span>Preparar resposta pronta ao abrir (sem enviar)</span></label>
+          <label class="check-row"><input id="copFeatRadarAutoAudio" type="checkbox" checked /> <span>Pré-transcrever áudios curtos (até 2 min)</span></label>
+          <label class="check-row"><input id="copFeatRadarIgnoreGroups" type="checkbox" checked /> <span>Ignorar grupos (economiza cota grátis)</span></label>
+        </div>
+        <div class="row-gap mt-8" style="flex-wrap:wrap">
+          <div style="flex:1;min-width:140px">
+            <label for="copRadarUrgentMin">Alerta urgente após (min)</label>
+            <input id="copRadarUrgentMin" type="number" min="1" max="60" value="2" />
+          </div>
+          <div style="flex:1;min-width:140px">
+            <label for="copRadarNormalMin">Alerta normal após (min)</label>
+            <input id="copRadarNormalMin" type="number" min="1" max="120" value="5" />
+          </div>
         </div>
 
         <div id="copConfigMsg" class="account-feedback hidden"></div>
