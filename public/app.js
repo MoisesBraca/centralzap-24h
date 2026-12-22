@@ -455,6 +455,7 @@
     if (logout && !logout._bound) {
       logout._bound = true;
       logout.addEventListener('click', async () => {
+        cancelActiveRecording();
         try { await api('/api/auth/logout', 'POST', {}, { auth: false }); } catch {}
         clearSessionAndShowLogin('Você saiu da conta.');
       });
@@ -2904,48 +2905,320 @@
     }
   });
 
+  // --- AUDIO RECORDING (WhatsApp-style live waveform + timer + discard) ---
+  const ICON_TRASH = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
+
+  function pickAudioMimeType() {
+    if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') return '';
+    const candidates = ['audio/ogg;codecs=opus', 'audio/webm;codecs=opus', 'audio/webm'];
+    return candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+  }
+
+  function formatRecTime(ms) {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  function friendlyMicError(err) {
+    const name = String(err?.name || '');
+    const msg = String(err?.message || '');
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      return 'Microfone indisponível neste endereço. Abra o CentralZap pelo aplicativo ou em http://127.0.0.1:3456.';
+    }
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      return 'Permissão de microfone negada. Libere o microfone para o CentralZap e tente novamente.';
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      return 'Nenhum microfone detectado no computador.';
+    }
+    if (name === 'NotReadableError' || name === 'TrackStartError') {
+      return 'Microfone ocupado por outro aplicativo ou falha no dispositivo de áudio.';
+    }
+    if (name === 'OverconstrainedError') {
+      return 'Configuração de áudio não suportada pelo microfone.';
+    }
+    return msg ? `Não foi possível iniciar o microfone: ${msg}` : 'Permissão de microfone indisponível.';
+  }
+
+  function cancelActiveRecording() {
+    const rec = state.recordingTarget;
+    if (!rec) return;
+    rec.cancelled = true;
+    try {
+      if (state.mediaRecorder && state.mediaRecorder.state !== 'inactive') {
+        state.mediaRecorder.stop();
+      } else {
+        rec.cleanup?.();
+      }
+    } catch {
+      rec.cleanup?.();
+    }
+  }
+
+  function mountRecordingBar(rec, composerEl) {
+    if (!composerEl || !rec) return;
+    const oldBar = composerEl.querySelector('.audio-rec-bar');
+    if (oldBar) oldBar.remove();
+    composerEl.appendChild(rec.barEl);
+    rec.resizeCanvas?.();
+  }
+
   async function toggleAudioRecording(ticketId, btnEl) {
     if (!ticketId) return;
-    if (state.mediaRecorder && state.mediaRecorder.state === 'recording') {
-      state.mediaRecorder.stop();
-      if (state.recordingTarget?.btnEl) {
-        state.recordingTarget.btnEl.classList.remove('recording');
-        state.recordingTarget.btnEl.innerHTML = ICON_MIC;
+
+    // Clicking the mic button again while recording on the same chat stops & sends
+    if (state.recordingTarget && state.mediaRecorder && state.mediaRecorder.state === 'recording') {
+      if (state.recordingTarget.ticketId === ticketId && state.recordingTarget.btnEl === btnEl) {
+        state.recordingTarget.cancelled = false;
+        state.mediaRecorder.stop();
+        return;
       }
-      state.recordingTarget = null;
+      cancelActiveRecording();
+    }
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      toast(friendlyMicError(null), true);
       return;
     }
+
+    let stream;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mr = new MediaRecorder(stream);
-      state.mediaRecorder = mr;
-      state.recordingTarget = { ticketId, btnEl };
-      state.audioChunks = [];
-      mr.ondataavailable = (e) => {
-        if (e.data.size > 0) state.audioChunks.push(e.data);
-      };
-      mr.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(state.audioChunks, { type: mr.mimeType || 'audio/webm' });
-        const base64 = await new Promise((resolve) => {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err) {
+      toast(friendlyMicError(err), true);
+      return;
+    }
+
+    let mr;
+    const chosenMime = pickAudioMimeType();
+    try {
+      mr = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
+    } catch (err) {
+      stream.getTracks().forEach((t) => t.stop());
+      toast(friendlyMicError(err), true);
+      return;
+    }
+
+    const composerEl = btnEl?.closest('.chat-composer');
+    const barEl = document.createElement('div');
+    barEl.className = 'audio-rec-bar';
+    barEl.innerHTML = `
+      <button type="button" class="audio-rec-cancel" title="Descartar gravação" aria-label="Descartar gravação">${ICON_TRASH}</button>
+      <span class="audio-rec-dot" aria-hidden="true"></span>
+      <span class="audio-rec-timer">0:00</span>
+      <div class="audio-rec-wave-wrap"><canvas class="audio-rec-canvas"></canvas></div>
+      <button type="button" class="audio-rec-send" title="Parar e enviar áudio" aria-label="Parar e enviar áudio">${ICON_SEND}</button>
+    `;
+
+    const cancelBtn = barEl.querySelector('.audio-rec-cancel');
+    const sendBtn = barEl.querySelector('.audio-rec-send');
+    const timerEl = barEl.querySelector('.audio-rec-timer');
+    const waveWrap = barEl.querySelector('.audio-rec-wave-wrap');
+    const canvas = barEl.querySelector('.audio-rec-canvas');
+    const ctx = canvas.getContext('2d');
+
+    const startedAt = Date.now();
+    const bars = [];
+    let rafId = 0;
+    let lastSampleAt = 0;
+    let audioCtx = null;
+    let analyser = null;
+    let timeData = null;
+
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) {
+        audioCtx = new AC();
+        if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+        const source = audioCtx.createMediaStreamSource(stream);
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.72;
+        source.connect(analyser);
+        timeData = new Uint8Array(analyser.fftSize);
+      }
+    } catch {}
+
+    function resizeCanvas() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(80, Math.floor(canvas.clientWidth || waveWrap.clientWidth - 20 || 220));
+      const h = 28;
+      canvas.width = w * dpr;
+      canvas.height = h * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    function drawWave(now) {
+      rafId = requestAnimationFrame(drawWave);
+      if (now - lastSampleAt >= 55) {
+        lastSampleAt = now;
+        let amp = 0.08;
+        if (analyser && timeData) {
+          analyser.getByteTimeDomainData(timeData);
+          let sumSq = 0;
+          for (let i = 0; i < timeData.length; i++) {
+            const v = (timeData[i] - 128) / 128;
+            sumSq += v * v;
+          }
+          const rms = Math.sqrt(sumSq / timeData.length);
+          amp = Math.min(1, Math.max(0.08, rms * 3.6));
+        }
+        bars.push(amp);
+        const w = Math.max(80, Math.floor(canvas.clientWidth || 220));
+        const maxBars = Math.max(12, Math.floor(w / 5));
+        if (bars.length > maxBars) bars.splice(0, bars.length - maxBars);
+      }
+
+      const w = Math.max(80, Math.floor(canvas.clientWidth || 220));
+      const h = 28;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (canvas.width !== w * dpr) resizeCanvas();
+
+      ctx.clearRect(0, 0, w, h);
+      const barW = 3;
+      const gap = 2;
+      const step = barW + gap;
+      const grad = ctx.createLinearGradient(0, 0, w, 0);
+      grad.addColorStop(0, '#00a884');
+      grad.addColorStop(0.6, '#25d366');
+      grad.addColorStop(1, '#58f793');
+      ctx.fillStyle = grad;
+
+      // Draw scrolling right-to-left like WhatsApp's official voice recorder
+      let x = w - barW;
+      for (let i = bars.length - 1; i >= 0 && x >= 0; i--) {
+        const bh = Math.max(3, Math.round(bars[i] * (h - 4)));
+        const y = Math.round((h - bh) / 2);
+        const r = Math.min(1.5, bh / 2);
+        ctx.beginPath();
+        ctx.moveTo(x + r, y);
+        ctx.lineTo(x + barW - r, y);
+        ctx.quadraticCurveTo(x + barW, y, x + barW, y + r);
+        ctx.lineTo(x + barW, y + bh - r);
+        ctx.quadraticCurveTo(x + barW, y + bh, x + barW - r, y + bh);
+        ctx.lineTo(x + r, y + bh);
+        ctx.quadraticCurveTo(x, y + bh, x, y + bh - r);
+        ctx.lineTo(x, y + r);
+        ctx.quadraticCurveTo(x, y, x + r, y);
+        ctx.closePath();
+        ctx.fill();
+        x -= step;
+      }
+    }
+
+    const timerId = setInterval(() => {
+      timerEl.textContent = formatRecTime(Date.now() - startedAt);
+    }, 250);
+
+    let cleaned = false;
+    function cleanupResources() {
+      if (cleaned) return;
+      cleaned = true;
+      clearInterval(timerId);
+      if (rafId) cancelAnimationFrame(rafId);
+      stream.getTracks().forEach((t) => t.stop());
+      if (audioCtx) {
+        try { audioCtx.close().catch(() => {}); } catch {}
+        audioCtx = null;
+      }
+      if (btnEl) {
+        btnEl.classList.remove('recording');
+        btnEl.innerHTML = ICON_MIC;
+      }
+    }
+
+    const rec = {
+      ticketId,
+      btnEl,
+      barEl,
+      cancelled: false,
+      resizeCanvas,
+      cleanup: () => {
+        cleanupResources();
+        barEl.remove();
+        if (state.recordingTarget === rec) state.recordingTarget = null;
+      },
+    };
+
+    state.mediaRecorder = mr;
+    state.recordingTarget = rec;
+    state.audioChunks = [];
+
+    cancelBtn.addEventListener('click', () => {
+      rec.cancelled = true;
+      try {
+        if (mr.state !== 'inactive') mr.stop();
+        else rec.cleanup();
+      } catch {
+        rec.cleanup();
+      }
+    });
+
+    sendBtn.addEventListener('click', () => {
+      rec.cancelled = false;
+      try {
+        if (mr.state === 'recording') mr.stop();
+      } catch {
+        rec.cleanup();
+      }
+    });
+
+    mr.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) state.audioChunks.push(e.data);
+    };
+
+    mr.onstop = async () => {
+      const durationMs = Date.now() - startedAt;
+      const wasCancelled = rec.cancelled;
+      cleanupResources();
+
+      if (wasCancelled) {
+        barEl.remove();
+        if (state.recordingTarget === rec) state.recordingTarget = null;
+        return;
+      }
+
+      const finalMime = mr.mimeType || chosenMime || 'audio/webm';
+      const blob = new Blob(state.audioChunks, { type: finalMime });
+      if (blob.size === 0 || durationMs < 350) {
+        barEl.remove();
+        if (state.recordingTarget === rec) state.recordingTarget = null;
+        toast('Áudio muito curto.', true);
+        return;
+      }
+
+      barEl.classList.add('sending');
+      waveWrap.innerHTML = '<span class="audio-rec-sending-text">Enviando áudio...</span>';
+
+      try {
+        const base64 = await new Promise((resolve, reject) => {
           const r = new FileReader();
           r.onload = () => resolve(r.result);
+          r.onerror = () => reject(new Error('Falha ao ler áudio gravado.'));
           r.readAsDataURL(blob);
         });
-        try {
-          await api(`/api/tickets/${ticketId}/send-audio`, 'POST', { base64, filename: 'audio.ogg' });
-          toast('Áudio enviado!');
-        } catch (err) {
-          toast(err.message, true);
-        }
-      };
-      mr.start();
+        const filename = finalMime.includes('ogg') ? 'audio.ogg' : 'audio.webm';
+        await api(`/api/tickets/${ticketId}/send-audio`, 'POST', { base64, filename });
+        toast('Áudio enviado!');
+      } catch (err) {
+        toast(err.message || 'Falha ao enviar áudio.', true);
+      } finally {
+        barEl.remove();
+        if (state.recordingTarget === rec) state.recordingTarget = null;
+      }
+    };
+
+    if (composerEl) {
+      mountRecordingBar(rec, composerEl);
+      rafId = requestAnimationFrame(drawWave);
+    } else if (btnEl) {
       btnEl.classList.add('recording');
       btnEl.innerHTML = ICON_STOP;
-      toast('Gravando áudio... clique novamente para enviar.');
-    } catch {
-      toast('Permissão de microfone indisponível.', true);
     }
+
+    mr.start(250);
   }
 
   $('btnRecordAudio').addEventListener('click', () => toggleAudioRecording(state.activeTicketId, $('btnRecordAudio')));
@@ -3490,6 +3763,10 @@
 
       const micBtn = document.getElementById(`splitMic${idx}`);
       micBtn.addEventListener('click', () => toggleAudioRecording(activeTicket.id, micBtn));
+      if (state.recordingTarget && state.recordingTarget.ticketId === activeTicket.id && state.recordingTarget.barEl) {
+        state.recordingTarget.btnEl = micBtn;
+        mountRecordingBar(state.recordingTarget, micBtn.closest('.chat-composer'));
+      }
     }
   }
 

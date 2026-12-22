@@ -4,6 +4,7 @@ const { execFile } = require('child_process');
 const wppconnect = require('@wppconnect-team/wppconnect');
 const db = require('./db');
 const { validateWebhookUrlWithDns } = require('./urlGuard');
+const { remuxAudioDataUrlToOgg } = require('./audioRemux');
 
 const TOKENS_DIR = path.join(db.DATA_DIR, 'tokens');
 const MEDIA_DIR = path.join(db.DATA_DIR, 'media');
@@ -683,12 +684,26 @@ class WppManager {
 
   async sendPtt(sessionName, to, base64, filename = 'audio.ogg', actor = null) {
     const chatId = normalizeRecipient(to);
+    let prepared;
+    try {
+      prepared = remuxAudioDataUrlToOgg(base64);
+    } catch (err) {
+      throw new Error(`Não foi possível preparar o áudio gravado: ${err?.message || 'formato inválido'}. Tente gravar novamente.`);
+    }
     if (actor) this.rememberPanelSender(sessionName, chatId, actor);
-    const res = await this.humanSend(sessionName, chatId, { kind: 'operator', indicator: 'recording' }, (client) =>
-      typeof client.sendPttFromBase64 === 'function'
-        ? client.sendPttFromBase64(chatId, base64, filename)
-        : client.sendFileFromBase64(chatId, base64, filename, '')
-    );
+    const res = await this.humanSend(sessionName, chatId, { kind: 'operator', indicator: 'recording' }, async (client) => {
+      try {
+        return typeof client.sendPttFromBase64 === 'function'
+          ? await client.sendPttFromBase64(chatId, prepared.base64, prepared.filename || filename)
+          : await client.sendFileFromBase64(chatId, prepared.base64, prepared.filename || filename, '');
+      } catch (err) {
+        const rawMsg = String(err?.message || err || '').trim();
+        if (!rawMsg || rawMsg.length <= 3) {
+          throw new Error(`Falha ao enviar áudio pelo WhatsApp (${rawMsg || 'formato não aceito'}). Tente gravar novamente.`);
+        }
+        throw err;
+      }
+    });
     const waId = typeof res?.id === 'string' ? res.id : res?.id?._serialized || null;
     if (waId && actor) {
       db.setMessageSender(waId, actor);

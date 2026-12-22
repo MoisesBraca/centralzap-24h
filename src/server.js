@@ -159,7 +159,9 @@ function hasValidInternalToken(req) {
 }
 
 function safeErrorMessage(err) {
-  const msg = err && err.message ? String(err.message) : 'Erro interno.';
+  const msg = err && err.message ? String(err.message).trim() : 'Erro interno.';
+  // Guard against cryptic minified WhatsApp Web errors (e.g. "t")
+  if (msg.length <= 2) return 'Erro ao processar solicitação no WhatsApp. Tente novamente.';
   // Do not leak stack/paths; keep known operational messages
   if (msg.length < 200 && !msg.includes('\\') && !msg.includes('/') && !msg.includes('node:')) return msg;
   return 'Erro interno ao processar a solicitação.';

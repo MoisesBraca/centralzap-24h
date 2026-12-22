@@ -273,7 +273,39 @@ class AutoUpdater {
     const apiUrl = testApiUrl || `https://api.github.com/repos/${repo}/releases/latest`;
 
     try {
-      const release = await fetchJson(apiUrl, this.getApiHeaders());
+      let release = null;
+      let manifest = null;
+
+      // For public repos without a token, fetch latest.json directly to avoid api.github.com's 60 req/h IP rate limit
+      if (!testApiUrl && !this.config.githubToken && repo) {
+        try {
+          const directManifest = await fetchJson(`https://github.com/${repo}/releases/latest/download/latest.json`, {}, 512 * 1024);
+          if (directManifest && normalizeVersion(directManifest.version) && /\.exe$/i.test(String(directManifest.file || ''))) {
+            manifest = directManifest;
+            const v = normalizeVersion(directManifest.version);
+            const safeFile = path.basename(String(directManifest.file)).replace(/[^a-zA-Z0-9._-]/g, '_');
+            release = {
+              tag_name: `v${v}`,
+              name: `CentralZap 24h v${v}`,
+              body: String(directManifest.notes || ''),
+              published_at: String(directManifest.releasedAt || ''),
+              html_url: `https://github.com/${repo}/releases/tag/v${v}`,
+              assets: [
+                {
+                  name: safeFile,
+                  size: Number(directManifest.size || 0),
+                  browser_download_url: `https://github.com/${repo}/releases/download/v${v}/${encodeURIComponent(safeFile)}`,
+                  url: '',
+                },
+              ],
+            };
+          }
+        } catch {}
+      }
+
+      if (!release) {
+        release = await fetchJson(apiUrl, this.getApiHeaders());
+      }
       const assets = Array.isArray(release.assets) ? release.assets : [];
 
       // Look for CentralZap24h-Setup-*.exe asset
@@ -284,8 +316,7 @@ class AutoUpdater {
 
       // Optional latest.json manifest for SHA-256 verification and structured release notes
       const manifestAsset = assets.find((a) => /^latest\.json$/i.test(String(a.name || '')));
-      let manifest = null;
-      if (manifestAsset) {
+      if (!manifest && manifestAsset) {
         try {
           const manifestUrl = this.config.githubToken && manifestAsset.url ? manifestAsset.url : manifestAsset.browser_download_url;
           const mHeaders = this.config.githubToken && manifestAsset.url
