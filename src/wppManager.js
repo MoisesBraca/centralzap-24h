@@ -31,6 +31,7 @@ const MIME_TO_EXT = {
   'image/gif': 'gif',
   'audio/ogg': 'ogg',
   'audio/ogg; codecs=opus': 'ogg',
+  'audio/ogg;codecs=opus': 'ogg',
   'audio/mpeg': 'mp3',
   'audio/mp4': 'm4a',
   'audio/webm': 'webm',
@@ -210,12 +211,15 @@ class WppManager {
     this.seenWaIds = new Set();
     this.autoMarks = new Map(); // `${session}:${chat}` -> [{ text, at }]  (texts the robot sent)
     this.panelSenders = new Map(); // `${session}:${chat}` -> [{ user, at }] (who sent from our panel)
+    this.pendingOutboundMedia = new Map(); // `${session}:${chat}` -> [{ buffer, mime, ext, filename, category, at }]
     this.pendingPanelDeletes = new Set(); // waId currently being deleted from our panel (prevents race with onRevokedMessage)
     this.deletedSessions = new Set(); // sessions recently deleted whose token folder is awaiting Windows lock release
     this.chatAutoLog = new Map(); // `${session}:${chat}` -> [timestamps]  (loop guard)
     this.typingPulses = new Map(); // `${session}:${chat}` -> last pulse timestamp
     this.presenceSubscribed = new Map(); // `${session}:${jid}` -> last subscribe timestamp
     this.avatarAttempted = new Map(); // `${session}:${chat}` -> timestamp
+    this.activeCalls = new Map(); // sessionName -> active/ringing call state
+    this.callPushing = new Set(); // sessionName currently pushing PCM frame to CDP
     this.watchdogTimer = null;
   }
 
@@ -669,13 +673,122 @@ class WppManager {
     return { waId, raw: res };
   }
 
+  parseDataUrlBuffer(base64, fallbackMime = 'application/octet-stream', filename = '') {
+    const raw = String(base64 || '').trim();
+    if (!raw) return null;
+    let mime = fallbackMime;
+    let b64 = raw;
+    const match = raw.match(/^data:([^,]*),([\s\S]*)$/i);
+    if (match) {
+      mime = (match[1].split(';')[0] || fallbackMime).trim().toLowerCase();
+      b64 = match[2];
+    }
+    const baseMime = String(mime || fallbackMime).split(';')[0].trim().toLowerCase();
+    const buffer = Buffer.from(b64, 'base64');
+    if (!buffer.length) return null;
+    const extFromFilename = filename ? path.extname(filename).replace('.', '').toLowerCase() : '';
+    const isAudio = baseMime.startsWith('audio/');
+    const ext = MIME_TO_EXT[baseMime] || extFromFilename || (isAudio ? 'ogg' : 'bin');
+    const category = isAudio
+      ? 'audio'
+      : baseMime.startsWith('image/')
+        ? 'image'
+        : baseMime.startsWith('video/')
+          ? 'video'
+          : 'file';
+    return { buffer, mime: baseMime, ext, filename: filename || `media.${ext}`, category };
+  }
+
+  rememberOutboundMedia(sessionName, chatId, { base64, mime, filename }) {
+    const parsed = this.parseDataUrlBuffer(base64, mime || 'application/octet-stream', filename || '');
+    if (!parsed) return null;
+    const entry = { ...parsed, at: Date.now() };
+    const key = `${sessionName}:${chatId}`;
+    const now = Date.now();
+    const list = (this.pendingOutboundMedia.get(key) || []).filter((item) => now - item.at < 60000);
+    list.push(entry);
+    this.pendingOutboundMedia.set(key, list);
+    return entry;
+  }
+
+  consumeOutboundMedia(sessionName, chatId, msgType = '') {
+    const now = Date.now();
+    const expectedCategory =
+      msgType === 'ptt' || msgType === 'audio'
+        ? 'audio'
+        : msgType === 'image' || msgType === 'sticker'
+          ? 'image'
+          : msgType === 'video'
+            ? 'video'
+            : '';
+
+    const exactKey = `${sessionName}:${chatId}`;
+    const exactList = (this.pendingOutboundMedia.get(exactKey) || []).filter((item) => now - item.at < 60000);
+    if (exactList.length) {
+      const idx = expectedCategory ? exactList.findIndex((i) => i.category === expectedCategory) : 0;
+      if (idx >= 0) {
+        const [picked] = exactList.splice(idx, 1);
+        if (exactList.length) this.pendingOutboundMedia.set(exactKey, exactList);
+        else this.pendingOutboundMedia.delete(exactKey);
+        return picked;
+      }
+      this.pendingOutboundMedia.set(exactKey, exactList);
+    } else {
+      this.pendingOutboundMedia.delete(exactKey);
+    }
+
+    // Fallback for @lid vs @c.us echo JID mismatch on the same session within 15s
+    const prefix = `${sessionName}:`;
+    for (const [k, rawList] of this.pendingOutboundMedia.entries()) {
+      if (!k.startsWith(prefix) || k === exactKey) continue;
+      const list = rawList.filter((item) => now - item.at < 60000);
+      const idx = list.findIndex(
+        (i) => now - i.at < 15000 && (!expectedCategory || i.category === expectedCategory)
+      );
+      if (idx >= 0) {
+        const [picked] = list.splice(idx, 1);
+        if (list.length) this.pendingOutboundMedia.set(k, list);
+        else this.pendingOutboundMedia.delete(k);
+        return picked;
+      }
+      if (list.length) this.pendingOutboundMedia.set(k, list);
+      else this.pendingOutboundMedia.delete(k);
+    }
+    return null;
+  }
+
+  saveOutboundMediaToDisk(waId, mediaEntry) {
+    const safeId = String(waId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(-60);
+    const fileName = `${safeId}.${mediaEntry.ext}`;
+    const fullPath = path.join(MEDIA_DIR, fileName);
+    if (!fs.existsSync(fullPath)) {
+      fs.writeFileSync(fullPath, mediaEntry.buffer);
+    }
+    return {
+      media_url: `/media/${fileName}`,
+      media_mime: mediaEntry.mime,
+      media_filename: mediaEntry.filename || fileName,
+    };
+  }
+
   async sendFile(sessionName, to, base64, filename, caption = '', actor = null) {
     const chatId = normalizeRecipient(to);
     if (actor) this.rememberPanelSender(sessionName, chatId, actor);
+    const outMedia = this.rememberOutboundMedia(sessionName, chatId, { base64, filename });
     const res = await this.humanSend(sessionName, chatId, { kind: 'operator', text: caption }, (client) =>
       client.sendFileFromBase64(chatId, base64, filename, caption)
     );
     const waId = typeof res?.id === 'string' ? res.id : res?.id?._serialized || null;
+    if (waId && outMedia) {
+      try {
+        const mediaInfo = this.saveOutboundMediaToDisk(waId, outMedia);
+        const existingMsg = db.getMessageByWaId(waId);
+        if (existingMsg && !existingMsg.media_url) {
+          db.updateMessageMedia(waId, mediaInfo);
+          this.emit('message-media', { ticket_id: existingMsg.ticket_id, wa_id: waId, ...mediaInfo });
+        }
+      } catch {}
+    }
     if (waId && actor) {
       db.setMessageSender(waId, actor);
     }
@@ -691,6 +804,11 @@ class WppManager {
       throw new Error(`Não foi possível preparar o áudio gravado: ${err?.message || 'formato inválido'}. Tente gravar novamente.`);
     }
     if (actor) this.rememberPanelSender(sessionName, chatId, actor);
+    const outMedia = this.rememberOutboundMedia(sessionName, chatId, {
+      base64: prepared.base64,
+      mime: prepared.mime || 'audio/ogg',
+      filename: prepared.filename || filename,
+    });
     const res = await this.humanSend(sessionName, chatId, { kind: 'operator', indicator: 'recording' }, async (client) => {
       try {
         return typeof client.sendPttFromBase64 === 'function'
@@ -705,6 +823,16 @@ class WppManager {
       }
     });
     const waId = typeof res?.id === 'string' ? res.id : res?.id?._serialized || null;
+    if (waId && outMedia) {
+      try {
+        const mediaInfo = this.saveOutboundMediaToDisk(waId, outMedia);
+        const existingMsg = db.getMessageByWaId(waId);
+        if (existingMsg && !existingMsg.media_url) {
+          db.updateMessageMedia(waId, mediaInfo);
+          this.emit('message-media', { ticket_id: existingMsg.ticket_id, wa_id: waId, ...mediaInfo });
+        }
+      } catch {}
+    }
     if (waId && actor) {
       db.setMessageSender(waId, actor);
     }
@@ -1215,6 +1343,19 @@ class WppManager {
       const fileName = `${safeId}.${ext}`;
       if (fs.existsSync(path.join(MEDIA_DIR, fileName))) {
         mediaInfo = { media_url: `/media/${fileName}`, media_mime: baseMime, media_filename: message.filename || fileName };
+      } else if (fromMe && isRealtime) {
+        const outMedia = this.consumeOutboundMedia(sessionName, chatId, message.type);
+        if (outMedia) {
+          try {
+            mediaInfo = this.saveOutboundMediaToDisk(waId, outMedia);
+          } catch {}
+        }
+      }
+      if (!mediaInfo.media_url && (message.type === 'ptt' || message.type === 'audio')) {
+        const oggName = `${safeId}.ogg`;
+        if (fs.existsSync(path.join(MEDIA_DIR, oggName))) {
+          mediaInfo = { media_url: `/media/${oggName}`, media_mime: 'audio/ogg', media_filename: message.filename || oggName };
+        }
       }
     }
 
@@ -1654,6 +1795,8 @@ class WppManager {
                 '--no-first-run',
                 '--disable-background-mode',
                 '--no-default-browser-check',
+                '--use-fake-ui-for-media-stream',
+                '--use-fake-device-for-media-stream',
               ],
             },
             catchQR: (base64Qrimg, _asciiQR, qrAttempts) => {
@@ -1754,6 +1897,9 @@ class WppManager {
       // Contact is typing / recording audio / online (handles @lid <-> @c.us and group participants)
       client.onPresenceChanged((ev) => this.handlePresenceEvent(name, ev));
 
+      // Voice / video call events (make, receive, answer, reject, mute, hang up)
+      this.registerCallListeners(name, client);
+
       // Connection health
       client.onStateChange((st) => {
         state.socketState = st;
@@ -1795,10 +1941,232 @@ class WppManager {
     }
   }
 
+  // ---------- voice calls (full-duplex audio bridge) ----------
+  buildCallPayload(sessionName, rawCall, status, existing = null) {
+    const peerJid = String(
+      rawCall?.peerJid ||
+      rawCall?.from ||
+      existing?.peerJid ||
+      ''
+    );
+    const groupJid = rawCall?.groupJid ? String(rawCall.groupJid) : (existing?.groupJid || null);
+    const matched = peerJid ? db.findTicketForPresence(sessionName, peerJid) : null;
+    const cfg = db.getSessionConfig(sessionName);
+    const fallbackPhone = peerJid ? peerJid.split('@')[0] : '';
+    const isOutgoing = Boolean(rawCall?.isOutgoing ?? rawCall?.outgoing ?? existing?.isOutgoing);
+    const now = Date.now();
+    return {
+      sessionName,
+      sessionLabel: cfg?.label || sessionName,
+      callId: String(rawCall?.id || existing?.callId || ''),
+      peerJid,
+      groupJid,
+      isGroup: Boolean(rawCall?.isGroup ?? existing?.isGroup ?? peerJid.endsWith('@g.us')),
+      isVideo: Boolean(rawCall?.isVideo ?? existing?.isVideo),
+      isOutgoing,
+      status,
+      muted: status === 'ended' ? false : Boolean(existing?.muted),
+      ticketId: matched?.id || existing?.ticketId || null,
+      contactName: matched?.contact_name || existing?.contactName || fallbackPhone || 'Contato WhatsApp',
+      contactPhone: matched?.contact_phone || existing?.contactPhone || fallbackPhone,
+      avatarUrl: matched?.avatar_url || existing?.avatarUrl || null,
+      startedAt: existing?.startedAt || now,
+      connectedAt: status === 'active' ? (existing?.connectedAt || now) : (existing?.connectedAt || null),
+      endedAt: status === 'ended' ? now : null,
+      wasConnected: Boolean(rawCall?.wasConnected ?? existing?.wasConnected ?? (existing?.connectedAt != null)),
+    };
+  }
+
+  registerCallListeners(sessionName, client) {
+    if (typeof client.onIncomingCall === 'function') {
+      client.onIncomingCall((ev) => {
+        if (ev?.outgoing) return;
+        const existing = this.activeCalls.get(sessionName);
+        const payload = this.buildCallPayload(sessionName, ev, 'ringing_in', existing);
+        this.activeCalls.set(sessionName, payload);
+        this.emit('call-event', payload);
+      });
+    }
+    if (typeof client.onCallOutgoing === 'function') {
+      client.onCallOutgoing((ev) => {
+        const existing = this.activeCalls.get(sessionName);
+        const payload = this.buildCallPayload(sessionName, { ...ev, isOutgoing: true }, 'calling', existing);
+        this.activeCalls.set(sessionName, payload);
+        this.emit('call-event', payload);
+      });
+    }
+    if (typeof client.onCallRinging === 'function') {
+      client.onCallRinging((ev) => {
+        const existing = this.activeCalls.get(sessionName);
+        const outgoing = Boolean(ev?.isOutgoing ?? ev?.outgoing ?? existing?.isOutgoing);
+        const payload = this.buildCallPayload(sessionName, ev, outgoing ? 'ringing_out' : 'ringing_in', existing);
+        this.activeCalls.set(sessionName, payload);
+        this.emit('call-event', payload);
+      });
+    }
+    if (typeof client.onCallAccepted === 'function') {
+      client.onCallAccepted((ev) => {
+        const existing = this.activeCalls.get(sessionName);
+        const payload = this.buildCallPayload(sessionName, ev, 'active', existing);
+        this.activeCalls.set(sessionName, payload);
+        this.emit('call-event', payload);
+      });
+    }
+    if (typeof client.onCallStateChanged === 'function') {
+      client.onCallStateChanged((ev) => {
+        const existing = this.activeCalls.get(sessionName);
+        const stName = String(ev?.stateName || '').toUpperCase();
+        if (!stName) return;
+        if (stName.includes('END') || stName.includes('REJECT') || stName.includes('TIMEOUT') || stName.includes('FAIL') || stName.includes('MISS')) {
+          const payload = this.buildCallPayload(sessionName, ev, 'ended', existing);
+          this.activeCalls.delete(sessionName);
+          this.emit('call-event', payload);
+          return;
+        }
+        let nextStatus = null;
+        if (stName.includes('ACTIVE') || stName.includes('ACCEPT') || stName.includes('CONNECT')) nextStatus = 'active';
+        else if (stName.includes('RING')) nextStatus = Boolean(ev?.isOutgoing ?? existing?.isOutgoing) ? 'ringing_out' : 'ringing_in';
+        else if (stName.includes('CALLING') || stName.includes('OFFER')) nextStatus = 'calling';
+        if (nextStatus) {
+          const payload = this.buildCallPayload(sessionName, ev, nextStatus, existing);
+          this.activeCalls.set(sessionName, payload);
+          this.emit('call-event', payload);
+        }
+      });
+    }
+    if (typeof client.onCallEnded === 'function') {
+      client.onCallEnded((ev) => {
+        const existing = this.activeCalls.get(sessionName);
+        const payload = this.buildCallPayload(sessionName, ev, 'ended', existing);
+        this.activeCalls.delete(sessionName);
+        this.emit('call-event', payload);
+      });
+    }
+  }
+
+  listActiveCalls() {
+    return Array.from(this.activeCalls.values());
+  }
+
+  async startVoiceCall(sessionName, to) {
+    const client = this.getClient(sessionName);
+    if (typeof client.call !== 'function') {
+      throw new Error('Esta sessão não suporta chamadas de voz.');
+    }
+    const chatId = normalizeRecipient(to);
+    if (!chatId) throw new Error('Destinatário inválido para ligação.');
+    if (chatId.endsWith('@g.us')) {
+      throw new Error('Ligações diretas estão disponíveis apenas para conversas individuais.');
+    }
+    if (this.activeCalls.has(sessionName)) {
+      throw new Error('Já existe uma ligação ativa nesta conta.');
+    }
+    const info = await client.call(chatId, { isVideo: false, audioInjection: true });
+    const payload = this.buildCallPayload(
+      sessionName,
+      { ...(info || {}), peerJid: info?.peerJid || chatId, isOutgoing: true, isVideo: false },
+      'calling'
+    );
+    this.activeCalls.set(sessionName, payload);
+    this.emit('call-event', payload);
+    return payload;
+  }
+
+  async acceptVoiceCall(sessionName, callId) {
+    const client = this.getClient(sessionName);
+    if (typeof client.acceptCall !== 'function') {
+      throw new Error('Esta sessão não suporta atender chamadas.');
+    }
+    const existing = this.activeCalls.get(sessionName);
+    const targetId = callId || existing?.callId || undefined;
+    await client.acceptCall(targetId, { video: false, audioInjection: true });
+    const payload = this.buildCallPayload(sessionName, { id: targetId }, 'active', existing);
+    this.activeCalls.set(sessionName, payload);
+    this.emit('call-event', payload);
+    return payload;
+  }
+
+  async rejectVoiceCall(sessionName, callId) {
+    const client = this.getClient(sessionName);
+    const existing = this.activeCalls.get(sessionName);
+    const targetId = callId || existing?.callId || undefined;
+    if (typeof client.rejectCall === 'function') {
+      await client.rejectCall(targetId).catch(() => {});
+    }
+    const payload = this.buildCallPayload(sessionName, { id: targetId }, 'ended', existing);
+    this.activeCalls.delete(sessionName);
+    this.emit('call-event', payload);
+    return payload;
+  }
+
+  async endVoiceCall(sessionName, callId) {
+    const existing = this.activeCalls.get(sessionName);
+    const targetId = callId || existing?.callId || undefined;
+    const s = this.sessions.get(sessionName);
+    if (s?.client) {
+      if (typeof s.client.endCall === 'function') await s.client.endCall(targetId).catch(() => {});
+      if (typeof s.client.stopCallAudio === 'function') await s.client.stopCallAudio().catch(() => {});
+    }
+    const payload = this.buildCallPayload(sessionName, { id: targetId }, 'ended', existing);
+    this.activeCalls.delete(sessionName);
+    this.emit('call-event', payload);
+    return payload;
+  }
+
+  async setVoiceCallMute(sessionName, muted, callId) {
+    const client = this.getClient(sessionName);
+    const existing = this.activeCalls.get(sessionName);
+    if (!existing) throw new Error('Nenhuma ligação ativa nesta conta.');
+    const targetId = callId || existing.callId || undefined;
+    const nextMuted = Boolean(muted);
+    if (typeof client.setCallMute === 'function') {
+      await client.setCallMute(nextMuted, targetId).catch(() => {});
+    }
+    const payload = { ...existing, muted: nextMuted };
+    this.activeCalls.set(sessionName, payload);
+    this.emit('call-event', payload);
+    return payload;
+  }
+
+  attachCallAudioStream(sessionName, onRemotePcm) {
+    const s = this.sessions.get(sessionName);
+    if (!s?.client || typeof s.client.onCallAudioFrame !== 'function') {
+      return { dispose: () => {} };
+    }
+    const sub = s.client.onCallAudioFrame(
+      (frame) => {
+        if (!frame?.samples) return;
+        try {
+          const pcm = Buffer.from(frame.samples, 'base64');
+          if (pcm.length) onRemotePcm(pcm, frame.sampleRate || 16000);
+        } catch {}
+      },
+      { source: 'remote' }
+    );
+    return sub && typeof sub.dispose === 'function' ? sub : { dispose: () => {} };
+  }
+
+  async pushVoiceCallPcm(sessionName, pcmBuffer) {
+    if (!pcmBuffer?.length || this.callPushing.has(sessionName)) return;
+    const s = this.sessions.get(sessionName);
+    if (!s?.client || typeof s.client.pushCallAudio !== 'function') return;
+    const cur = this.activeCalls.get(sessionName);
+    if (!cur || cur.muted || cur.status === 'ended') return;
+    this.callPushing.add(sessionName);
+    try {
+      await s.client.pushCallAudio(pcmBuffer, { sampleRate: 16000 });
+    } catch {
+      // ignore transient push error if call ended mid-frame
+    } finally {
+      this.callPushing.delete(sessionName);
+    }
+  }
+
   async closeSession(name) {
     const s = this.sessions.get(name);
     if (!s) return;
     s.manualClose = true;
+    this.activeCalls.delete(name);
     this.clearRetryTimer(s);
     db.upsertSessionConfig(name, { auto_start: false });
     await this.closeClientSafely(s, 5000);
@@ -1813,6 +2181,7 @@ class WppManager {
     const s = this.sessions.get(name);
     if (!s || !s.client) throw new Error('Sessão não conectada.');
     s.manualClose = true;
+    this.activeCalls.delete(name);
     this.clearRetryTimer(s);
     db.upsertSessionConfig(name, { auto_start: false });
     await s.client.logout().catch(() => {});
@@ -1893,6 +2262,7 @@ class WppManager {
     this.deletedSessions.add(name);
 
     const tokenPath = path.join(TOKENS_DIR, name);
+    this.activeCalls.delete(name);
     const s = this.sessions.get(name);
     if (s) {
       s.manualClose = true;
@@ -1926,6 +2296,7 @@ class WppManager {
 
   async closeAll() {
     if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+    this.activeCalls.clear();
     const closing = Array.from(this.sessions.values()).map(async (s) => {
       s.manualClose = true; // do NOT touch auto_start: these phones come back on the next boot
       this.clearRetryTimer(s);

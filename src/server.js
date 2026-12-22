@@ -2,6 +2,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { WebSocketServer } = require('ws');
 const db = require('./db');
 const auth = require('./auth');
 const { validateWebhookUrl } = require('./urlGuard');
@@ -52,7 +53,7 @@ function setSecurityHeaders(res, { api = false } = {}) {
     "img-src 'self' data: blob:",
     "media-src 'self' blob:",
     "font-src 'self' data:",
-    "connect-src 'self'",
+    "connect-src 'self' ws: wss:",
     "frame-ancestors 'none'",
     "base-uri 'self'",
     "form-action 'self'",
@@ -242,6 +243,22 @@ function broadcast(eventName, payload) {
     }
   }
   // Fire native Windows 10/11 Toast whenever the window is minimized, unfocused, or closed
+  if (eventName === 'call-event' && payload?.status === 'ringing_in') {
+    const windowIsAway = sseClients.size === 0 || !uiFocused;
+    if (desktopNotificationsEnabled && windowIsAway) {
+      const imagePath = payload.avatarUrl ? path.join(AVATARS_DIR, path.basename(payload.avatarUrl)) : '';
+      showWindowsToast({
+        title: '📞 Ligação recebida',
+        subtitle: payload.sessionLabel ? `CentralZap 24h • ${payload.sessionLabel}` : 'CentralZap 24h',
+        body: payload.contactName || payload.contactPhone || 'Chamada WhatsApp',
+        imagePath,
+        url: `http://127.0.0.1:${PORT}`,
+        ticketId: payload.ticketId || '',
+        dataDir: db.DATA_DIR,
+        internalToken: INTERNAL_TOKEN,
+      });
+    }
+  }
   if (eventName === 'message' && payload?.message && !payload.message.from_me) {
     const windowIsAway = sseClients.size === 0 || !uiFocused;
     if (desktopNotificationsEnabled && windowIsAway) {
@@ -833,6 +850,7 @@ const server = http.createServer(async (req, res) => {
           copilotState: copilot.getPublicState(),
           condoRules: db.listCondoRules(),
           radarItems: db.listTicketRadars(300),
+          activeCalls: wpp.listActiveCalls(),
         });
       }
 
@@ -2230,6 +2248,56 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
+      // Voice Calls (WhatsApp full-duplex calls via CallLayer)
+      if (req.method === 'GET' && pathname === '/api/calls') {
+        return sendJson(res, 200, { calls: wpp.listActiveCalls() });
+      }
+      if (req.method === 'POST' && pathname === '/api/calls/start') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 20, key: 'call-start' })) return;
+        const body = await readJsonBody(req, 8 * 1024);
+        let sessionName = String(body.sessionName || '').trim();
+        let chatId = String(body.chatId || '').trim();
+        if (body.ticketId) {
+          const tk = db.getTicketById(Number(body.ticketId));
+          if (!tk) return sendJson(res, 404, { error: 'Conversa não encontrada.' });
+          sessionName = tk.session_name;
+          chatId = tk.chat_id;
+        }
+        if (!sessionName || !chatId) {
+          return sendJson(res, 400, { error: 'Informe ticketId ou sessionName + chatId.' });
+        }
+        const call = await wpp.startVoiceCall(sessionName, chatId);
+        return sendJson(res, 200, { call });
+      }
+      if (req.method === 'POST' && pathname === '/api/calls/accept') {
+        const body = await readJsonBody(req, 8 * 1024);
+        const sessionName = String(body.sessionName || '').trim();
+        if (!sessionName) return sendJson(res, 400, { error: 'Informe sessionName.' });
+        const call = await wpp.acceptVoiceCall(sessionName, body.callId ? String(body.callId) : undefined);
+        return sendJson(res, 200, { call });
+      }
+      if (req.method === 'POST' && pathname === '/api/calls/reject') {
+        const body = await readJsonBody(req, 8 * 1024);
+        const sessionName = String(body.sessionName || '').trim();
+        if (!sessionName) return sendJson(res, 400, { error: 'Informe sessionName.' });
+        const call = await wpp.rejectVoiceCall(sessionName, body.callId ? String(body.callId) : undefined);
+        return sendJson(res, 200, { ok: true, call });
+      }
+      if (req.method === 'POST' && pathname === '/api/calls/end') {
+        const body = await readJsonBody(req, 8 * 1024);
+        const sessionName = String(body.sessionName || '').trim();
+        if (!sessionName) return sendJson(res, 400, { error: 'Informe sessionName.' });
+        const call = await wpp.endVoiceCall(sessionName, body.callId ? String(body.callId) : undefined);
+        return sendJson(res, 200, { ok: true, call });
+      }
+      if (req.method === 'POST' && pathname === '/api/calls/mute') {
+        const body = await readJsonBody(req, 8 * 1024);
+        const sessionName = String(body.sessionName || '').trim();
+        if (!sessionName) return sendJson(res, 400, { error: 'Informe sessionName.' });
+        const call = await wpp.setVoiceCallMute(sessionName, Boolean(body.muted), body.callId ? String(body.callId) : undefined);
+        return sendJson(res, 200, { call });
+      }
+
       // Metrics
       if (req.method === 'GET' && pathname === '/api/metrics') {
         if (!db.hasPermission(currentUser, 'can_view_dashboard')) {
@@ -2262,6 +2330,50 @@ const server = http.createServer(async (req, res) => {
     console.error('[api-error]', err?.message || err);
     const status = err?.message === 'JSON inválido.' || String(err?.message || '').includes('payload muito grande') ? 400 : 500;
     sendJson(res, status, { error: status === 400 ? (err?.message || 'Requisição inválida.') : safeErrorMessage(err) });
+  }
+});
+
+const callWss = new WebSocketServer({ noServer: true });
+
+server.on('upgrade', (req, socket, head) => {
+  try {
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    if (url.pathname !== '/ws/call') {
+      socket.destroy();
+      return;
+    }
+    const user = getAuthUser(req, { allowQueryToken: true, allowCookie: true });
+    if (!user) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const sessionName = String(url.searchParams.get('session') || '').trim();
+    const sess = wpp.sessions.get(sessionName);
+    if (!sessionName || !sess || !sess.client) {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    callWss.handleUpgrade(req, socket, head, (ws) => {
+      const sub = wpp.attachCallAudioStream(sessionName, (pcmBuf) => {
+        if (ws.readyState === 1) {
+          try { ws.send(pcmBuf, { binary: true }); } catch {}
+        }
+      });
+      ws.on('message', (data, isBinary) => {
+        if (isBinary && Buffer.isBuffer(data) && data.length) {
+          wpp.pushVoiceCallPcm(sessionName, data).catch(() => {});
+        }
+      });
+      const cleanup = () => {
+        try { sub?.dispose?.(); } catch {}
+      };
+      ws.on('close', cleanup);
+      ws.on('error', cleanup);
+    });
+  } catch {
+    try { socket.destroy(); } catch {}
   }
 });
 

@@ -549,12 +549,25 @@ class AutoUpdater {
 
     // Self-cleaning PowerShell updater script that waits for graceful exit, runs NSIS /S preserving data\, and ensures relaunch
     const scriptPath = path.join(this.updatesDir, 'apply-update.ps1');
+    const vbsPath = path.join(this.updatesDir, 'apply-update.vbs');
     const escPs = (s) => String(s).replace(/'/g, "''");
+    const escVbs = (s) => String(s).replace(/"/g, '""');
     const psScript = `$ErrorActionPreference = 'SilentlyContinue'
 $setupExe = '${escPs(setupExe)}'
 $installDir = '${escPs(installDir)}'
 $launcherPid = ${launcherPid}
 $nodePid = ${nodePid}
+$vbsPath = '${escPs(vbsPath)}'
+$updatesDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$logFile = Join-Path $updatesDir 'update.log'
+
+function Write-UpdLog($msg) {
+  try {
+    Add-Content -LiteralPath $logFile -Value ("[" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + "] " + $msg) -Encoding UTF8
+  } catch {}
+}
+
+Write-UpdLog "Iniciando atualizacao: $setupExe -> $installDir (launcher=$launcherPid node=$nodePid)"
 
 # 1. Wait up to 12s for CentralZap24h.exe and node.exe to shut down cleanly
 for ($i = 0; $i -lt 24; $i++) {
@@ -565,36 +578,65 @@ for ($i = 0; $i -lt 24; $i++) {
 }
 if ($launcherPid -gt 0) { Stop-Process -Id $launcherPid -Force -ErrorAction SilentlyContinue }
 Stop-Process -Id $nodePid -Force -ErrorAction SilentlyContinue
-$tokensPrefix = (Join-Path $installDir 'data\tokens') + '\'
+$tokensPrefix = (Join-Path $installDir 'data\\tokens') + '\\'
 Get-CimInstance Win32_Process -Filter "Name='chrome.exe' OR Name='msedge.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($tokensPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Milliseconds 800
+Write-UpdLog "Processos encerrados. Executando instalador silencioso..."
 
 # 2. Run NSIS installer silently into exact existing install folder (data\\ is 100% preserved!)
 # Note: NSIS requires /D=path to be the LAST argument, unquoted, with no trailing backslash.
 $cmdLine = "/S /D=$installDir"
 $proc = Start-Process -FilePath $setupExe -ArgumentList $cmdLine -PassThru -Wait
+Write-UpdLog ("Instalador finalizado com codigo: " + $(if ($proc) { $proc.ExitCode } else { 'null' }))
 
 # 3. Ensure CentralZap24h.exe is running after update
 Start-Sleep -Seconds 2
 $exePath = Join-Path $installDir 'CentralZap24h.exe'
 $running = Get-Process -Name 'CentralZap24h' -ErrorAction SilentlyContinue
 if (-not $running -and (Test-Path $exePath)) {
+  Write-UpdLog "Reabrindo $exePath"
   Start-Process 'explorer.exe' -ArgumentList ('"' + $exePath + '"')
+} else {
+  Write-UpdLog "CentralZap24h ja esta em execucao."
 }
 
-# 4. Clean up downloaded installer and this helper script
+# 4. Clean up downloaded installers and helper scripts
 Start-Sleep -Seconds 2
+Get-ChildItem -LiteralPath $updatesDir -Filter 'CentralZap24h-Setup-*.exe' -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $setupExe -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $vbsPath -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 `;
     fs.writeFileSync(scriptPath, psScript, 'utf8');
 
-    const child = spawn(
-      'powershell.exe',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
-      { detached: true, stdio: 'ignore', windowsHide: true }
-    );
-    child.unref();
+    // Launch via wscript.exe (WScript.Shell.Run ..., 0, False) because Node's
+    // spawn('powershell.exe', ..., { detached: true, windowsHide: true }) makes
+    // PowerShell 5.1 exit immediately with code 0 on Windows without running -File.
+    const vbsScript = `CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ""${escVbs(scriptPath)}""", 0, False\r\n`;
+    fs.writeFileSync(vbsPath, vbsScript, 'utf8');
+
+    const launchCmdFallback = () => {
+      try {
+        const fb = spawn(
+          'cmd.exe',
+          ['/d', '/c', 'start', '""', '/min', 'powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
+          { detached: true, stdio: 'ignore', windowsHide: true }
+        );
+        fb.unref();
+      } catch {}
+    };
+
+    try {
+      const child = spawn('wscript.exe', ['//nologo', vbsPath], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      child.on('error', () => launchCmdFallback());
+      child.unref();
+    } catch {
+      launchCmdFallback();
+    }
 
     if (typeof onBeforeExit === 'function') {
       setTimeout(() => onBeforeExit(), 300);

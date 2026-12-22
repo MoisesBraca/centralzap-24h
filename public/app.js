@@ -77,6 +77,7 @@
     radarMap: {}, // ticketId -> ticket_radar object
     radarDraftDismissed: {}, // ticketId -> last_msg_wa_id dismissed
     radarCalmTone: {}, // ticketId -> boolean
+    activeCall: null, // active/ringing WhatsApp voice call
   };
 
   function isAdmin() {
@@ -456,6 +457,8 @@
       logout._bound = true;
       logout.addEventListener('click', async () => {
         cancelActiveRecording();
+        stopCallAudioBridge();
+        stopCallRingtone();
         try { await api('/api/auth/logout', 'POST', {}, { auth: false }); } catch {}
         clearSessionAndShowLogin('Você saiu da conta.');
       });
@@ -482,8 +485,10 @@
         if (r && r.ticket_id) state.radarMap[Number(r.ticket_id)] = r;
       });
       state.auditBadgeCount = can('can_view_audit') ? Number(boot.auditDeletions24h || 0) : 0;
+      state.activeCall = Array.isArray(boot.activeCalls) && boot.activeCalls.length ? boot.activeCalls[0] : null;
 
       applyRoleUI();
+      renderCallWidget();
       renderPinBar();
       renderUpdateUI();
       renderCopilotUI();
@@ -707,6 +712,11 @@
       if (!tid) return;
       const tk = state.allTickets.find((x) => x.id === tid);
       if (tk) openTicketDirect(tk);
+    });
+
+    es.addEventListener('call-event', (e) => {
+      const payload = JSON.parse(e.data);
+      handleCallEvent(payload);
     });
 
     es.addEventListener('message-reaction', (e) => {
@@ -1812,6 +1822,11 @@
     $('chatContactName').textContent = name;
     $('chatAccountTag').innerHTML = `<i style="background:${accColor}"></i>${esc(accLabel)}`;
     $('chatContactSub').textContent = phone === name ? 'WhatsApp' : phone;
+    const callBtn = $('btnCallContact');
+    if (callBtn) {
+      const canCall = !ticket.is_group && Boolean(getSessionInfo(ticket.session_name).online);
+      callBtn.classList.toggle('hidden', !canCall);
+    }
   }
 
   async function selectTicket(ticketId, forceSync = false) {
@@ -3429,6 +3444,7 @@
                   </div>
                 </div>
                 <div class="row-gap">
+                  ${!activeTicket.is_group && info.online ? `<button id="splitCall${idx}" type="button" class="btn icon-btn sm-icon call-head-btn" title="Ligar pelo WhatsApp">${ICON_PHONE}</button>` : ''}
                   ${showSplitRadarBtn ? `<button id="splitAiRadar${idx}" type="button" class="btn chat-radar-btn sm" title="Analisar conversa no Radar IA (extrai dados e prepara resposta)">⚡</button>` : ''}
                   ${showSplitSum ? `<button id="splitAiSum${idx}" type="button" class="btn chat-ai-btn sm" title="Resumir conversa ou gerar ocorrência (Copiloto IA)">✨</button>` : ''}
                   <button id="splitSync${idx}" class="btn icon-btn sm-icon" title="Sincronizar">${ICON_SYNC}</button>
@@ -3566,6 +3582,9 @@
       document.getElementById(`splitRadarClose${idx}`)?.addEventListener('click', () => {
         if (splitRadar) state.radarDraftDismissed[activeTicket.id] = splitRadar.last_msg_wa_id || '1';
         renderSplitPane(idx);
+      });
+      document.getElementById(`splitCall${idx}`)?.addEventListener('click', () => {
+        startVoiceCallForTicket(activeTicket.id);
       });
       document.getElementById(`splitAiSum${idx}`)?.addEventListener('click', () => {
         if (state.copilotState?.features?.summarize) runChatSummary(activeTicket.id);
@@ -7303,6 +7322,328 @@
     }
   });
 
+  // --- VOICE CALLS (Full-duplex WhatsApp WebSocket PCM 16kHz Bridge) ---
+  const ICON_PHONE = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>';
+  const ICON_PHONE_OFF = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67m-2.67-3.34a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/><line x1="23" y1="1" x2="1" y2="23"/></svg>';
+  const ICON_MIC_OFF = '<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="1" y1="1" x2="23" y2="23"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"/><path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>';
+
+  let callRingTimer = null;
+  let callUiTimer = null;
+  let callWs = null;
+  let callWsSession = '';
+  let callPlayCtx = null;
+  let callNextPlayTime = 0;
+  let callCapCtx = null;
+  let callCapStream = null;
+  let callCapNode = null;
+  let callCapSrc = null;
+
+  function playRingChime() {
+    if (!state.soundOn) return;
+    try {
+      const ctx = audioCtx || (audioCtx = new (window.AudioContext || window.webkitAudioContext)());
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      const t = ctx.currentTime;
+      for (const [freq, start, dur] of [[659.25, 0, 0.28], [523.25, 0.34, 0.36]]) {
+        const o = ctx.createOscillator();
+        const g = ctx.createGain();
+        o.type = 'sine';
+        o.frequency.setValueAtTime(freq, t + start);
+        g.gain.setValueAtTime(0.001, t + start);
+        g.gain.exponentialRampToValueAtTime(0.14, t + start + 0.03);
+        g.gain.exponentialRampToValueAtTime(0.001, t + start + dur);
+        o.connect(g);
+        g.connect(ctx.destination);
+        o.start(t + start);
+        o.stop(t + start + dur + 0.02);
+      }
+    } catch {}
+  }
+
+  function startCallRingtone() {
+    if (callRingTimer) return;
+    playRingChime();
+    callRingTimer = setInterval(playRingChime, 2400);
+  }
+
+  function stopCallRingtone() {
+    if (callRingTimer) {
+      clearInterval(callRingTimer);
+      callRingTimer = null;
+    }
+  }
+
+  function downsampleFloat32ToInt16(input, inRate, outRate = 16000) {
+    if (inRate === outRate) {
+      const out = new Int16Array(input.length);
+      for (let i = 0; i < input.length; i++) {
+        const s = Math.max(-1, Math.min(1, input[i]));
+        out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+      return out;
+    }
+    const ratio = inRate / outRate;
+    const outLen = Math.max(1, Math.round(input.length / ratio));
+    const out = new Int16Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      const pos = i * ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const s0 = input[idx] || 0;
+      const s1 = input[Math.min(input.length - 1, idx + 1)] || s0;
+      const s = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac));
+      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    return out;
+  }
+
+  function stopCallAudioBridge() {
+    callWsSession = '';
+    if (callWs) {
+      try { callWs.close(); } catch {}
+      callWs = null;
+    }
+    if (callCapNode) {
+      try { callCapNode.disconnect(); } catch {}
+      callCapNode = null;
+    }
+    if (callCapSrc) {
+      try { callCapSrc.disconnect(); } catch {}
+      callCapSrc = null;
+    }
+    if (callCapStream) {
+      callCapStream.getTracks().forEach((t) => t.stop());
+      callCapStream = null;
+    }
+    if (callCapCtx) {
+      try { callCapCtx.close().catch(() => {}); } catch {}
+      callCapCtx = null;
+    }
+    if (callPlayCtx) {
+      try { callPlayCtx.close().catch(() => {}); } catch {}
+      callPlayCtx = null;
+    }
+    callNextPlayTime = 0;
+  }
+
+  async function startCallAudioBridge(sessionName) {
+    if (!sessionName) return;
+    if (callWs && callWsSession === sessionName && callWs.readyState <= 1) return;
+    stopCallAudioBridge();
+    callWsSession = sessionName;
+
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) {
+      try { callPlayCtx = new AC({ sampleRate: 16000 }); } catch { callPlayCtx = new AC(); }
+      if (callPlayCtx.state === 'suspended') callPlayCtx.resume().catch(() => {});
+      callNextPlayTime = 0;
+    }
+
+    const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${wsProto}//${location.host}/ws/call?session=${encodeURIComponent(sessionName)}`);
+    ws.binaryType = 'arraybuffer';
+    callWs = ws;
+
+    ws.onmessage = (ev) => {
+      if (!callPlayCtx || !(ev.data instanceof ArrayBuffer) || ev.data.byteLength < 2) return;
+      const int16 = new Int16Array(ev.data);
+      const float32 = new Float32Array(int16.length);
+      for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768;
+      try {
+        const audioBuf = callPlayCtx.createBuffer(1, float32.length, 16000);
+        audioBuf.getChannelData(0).set(float32);
+        const src = callPlayCtx.createBufferSource();
+        src.buffer = audioBuf;
+        src.connect(callPlayCtx.destination);
+        const now = callPlayCtx.currentTime;
+        if (callNextPlayTime < now || callNextPlayTime - now > 0.35) {
+          callNextPlayTime = now + 0.06;
+        }
+        src.start(callNextPlayTime);
+        callNextPlayTime += audioBuf.duration;
+      } catch {}
+    };
+
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      toast('Microfone indisponível para áudio da ligação.', true);
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+      });
+      if (callWs !== ws) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      callCapStream = stream;
+      callCapCtx = new AC();
+      if (callCapCtx.state === 'suspended') callCapCtx.resume().catch(() => {});
+      callCapSrc = callCapCtx.createMediaStreamSource(stream);
+      callCapNode = callCapCtx.createScriptProcessor(2048, 1, 1);
+
+      let pending = [];
+      let lastMeterAt = 0;
+      callCapNode.onaudioprocess = (e) => {
+        if (callWs !== ws || ws.readyState !== WebSocket.OPEN) return;
+        const input = e.inputBuffer.getChannelData(0);
+        const now = performance.now();
+        if (now - lastMeterAt >= 90) {
+          lastMeterAt = now;
+          let sumSq = 0;
+          for (let i = 0; i < input.length; i += 4) sumSq += input[i] * input[i];
+          const rms = Math.sqrt(sumSq / Math.max(1, Math.floor(input.length / 4)));
+          const bar = document.querySelector('#callWidget .call-mic-meter > i');
+          if (bar) bar.style.width = `${state.activeCall?.muted ? 0 : Math.min(100, Math.round(rms * 380))}%`;
+        }
+        if (state.activeCall?.muted) {
+          pending = [];
+          return;
+        }
+        const chunk16 = downsampleFloat32ToInt16(input, callCapCtx.sampleRate, 16000);
+        for (let i = 0; i < chunk16.length; i++) pending.push(chunk16[i]);
+        while (pending.length >= 1600) {
+          const slice = pending.splice(0, 1600);
+          ws.send(new Int16Array(slice).buffer);
+        }
+      };
+      callCapSrc.connect(callCapNode);
+      const silentGain = callCapCtx.createGain();
+      silentGain.gain.value = 0;
+      callCapNode.connect(silentGain);
+      silentGain.connect(callCapCtx.destination);
+    } catch (err) {
+      toast(friendlyMicError(err), true);
+    }
+  }
+
+  function formatCallDuration(ms) {
+    const sec = Math.max(0, Math.floor(ms / 1000));
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  function renderCallWidget() {
+    const el = $('callWidget');
+    if (!el) return;
+    if (callUiTimer) {
+      clearInterval(callUiTimer);
+      callUiTimer = null;
+    }
+    const call = state.activeCall;
+    if (!call || call.status === 'ended') {
+      el.classList.add('hidden');
+      el.classList.remove('is-ringing');
+      el.innerHTML = '';
+      return;
+    }
+
+    const isRingingIn = call.status === 'ringing_in';
+    const isActive = call.status === 'active';
+    const statusLabel = isRingingIn
+      ? 'Ligação recebida...'
+      : call.status === 'ringing_out'
+        ? 'Chamando...'
+        : call.status === 'calling'
+          ? 'Ligando...'
+          : call.muted
+            ? 'Em ligação (mudo)'
+            : 'Em ligação';
+
+    const initials = (call.contactName || '?').slice(0, 2).toUpperCase();
+    const avatarHtml = call.avatarUrl ? `<img src="${esc(call.avatarUrl)}" alt="" />` : esc(initials);
+    const timerStart = call.connectedAt || call.startedAt || Date.now();
+
+    el.classList.remove('hidden');
+    el.classList.toggle('is-ringing', isRingingIn);
+    el.innerHTML = `
+      <div class="call-widget-head">
+        <div class="call-widget-avatar">${avatarHtml}</div>
+        <div class="call-widget-meta">
+          <div class="call-widget-name">${esc(call.contactName || call.contactPhone || 'Contato')}</div>
+          <div class="call-widget-sub">${esc(call.sessionLabel || call.sessionName)} • ${esc(call.contactPhone || 'WhatsApp')}</div>
+        </div>
+      </div>
+      <div class="call-widget-status">
+        <span>${esc(statusLabel)}</span>
+        ${isActive ? '<div class="call-mic-meter" title="Nível do microfone"><i></i></div>' : ''}
+        <span id="callWidgetTimer" class="call-widget-timer">${isActive ? formatCallDuration(Date.now() - timerStart) : '•••'}</span>
+      </div>
+      <div class="call-widget-actions">
+        ${isRingingIn ? `<button id="btnCallAnswer" type="button" class="call-act-btn answer" title="Atender ligação">${ICON_PHONE}</button>` : ''}
+        ${!isRingingIn ? `<button id="btnCallMute" type="button" class="call-act-btn mute ${call.muted ? 'is-muted' : ''}" title="${call.muted ? 'Ativar microfone' : 'Mutar microfone'}">${call.muted ? ICON_MIC_OFF : ICON_MIC}</button>` : ''}
+        <button id="btnCallHangup" type="button" class="call-act-btn hangup" title="${isRingingIn ? 'Recusar ligação' : 'Encerrar ligação'}">${ICON_PHONE_OFF}</button>
+      </div>
+      ${call.isVideo ? '<div class="call-widget-note">Chamada de vídeo recebida — será atendida somente com áudio.</div>' : ''}
+    `;
+
+    if (isActive) {
+      callUiTimer = setInterval(() => {
+        const tEl = $('callWidgetTimer');
+        if (tEl) tEl.textContent = formatCallDuration(Date.now() - timerStart);
+      }, 1000);
+    }
+
+    $('btnCallAnswer')?.addEventListener('click', async () => {
+      try {
+        await api('/api/calls/accept', 'POST', { sessionName: call.sessionName, callId: call.callId });
+      } catch (err) {
+        toast(err.message || 'Falha ao atender ligação.', true);
+      }
+    });
+    $('btnCallMute')?.addEventListener('click', async () => {
+      try {
+        await api('/api/calls/mute', 'POST', { sessionName: call.sessionName, callId: call.callId, muted: !call.muted });
+      } catch (err) {
+        toast(err.message || 'Falha ao mutar microfone.', true);
+      }
+    });
+    $('btnCallHangup')?.addEventListener('click', async () => {
+      try {
+        const ep = isRingingIn ? '/api/calls/reject' : '/api/calls/end';
+        await api(ep, 'POST', { sessionName: call.sessionName, callId: call.callId });
+      } catch (err) {
+        toast(err.message || 'Falha ao encerrar ligação.', true);
+      }
+    });
+  }
+
+  function handleCallEvent(call) {
+    if (!call) return;
+    if (call.status === 'ended') {
+      const hadCall = Boolean(state.activeCall);
+      state.activeCall = null;
+      stopCallRingtone();
+      stopCallAudioBridge();
+      renderCallWidget();
+      if (hadCall) toast('Chamada encerrada.');
+      return;
+    }
+    state.activeCall = call;
+    renderCallWidget();
+    if (call.status === 'ringing_in') {
+      startCallRingtone();
+    } else if (call.status === 'active') {
+      stopCallRingtone();
+      startCallAudioBridge(call.sessionName);
+    } else {
+      stopCallRingtone();
+    }
+  }
+
+  async function startVoiceCallForTicket(ticketId) {
+    if (!ticketId) return;
+    try {
+      toast('Iniciando ligação...');
+      await api('/api/calls/start', 'POST', { ticketId });
+    } catch (err) {
+      toast(err.message || 'Não foi possível iniciar a ligação.', true);
+    }
+  }
+
+  $('btnCallContact')?.addEventListener('click', () => startVoiceCallForTicket(state.activeTicketId));
   $('btnDesktopNotify')?.addEventListener('click', testWindowsBalloon);
   $('btnSound')?.addEventListener('click', () => {
     state.soundOn = !state.soundOn;
