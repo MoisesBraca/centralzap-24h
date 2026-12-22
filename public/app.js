@@ -6257,8 +6257,9 @@
     try {
       const res = await api('/api/copilot/test', 'POST', {});
       const prov = res.provider === 'groq' ? 'Groq Cloud (Grátis)' : 'Google Gemini (Grátis)';
+      const mdlTxt = res.model ? ` — modelo ${res.model}` : '';
       if (msgEl) {
-        msgEl.textContent = `✅ Conexão validada com sucesso via ${prov}! Copiloto pronto para uso.`;
+        msgEl.textContent = `✅ Conexão validada com sucesso via ${prov}${mdlTxt}! Copiloto pronto para uso.`;
         msgEl.className = 'account-feedback ok';
       }
       toast(`Copiloto conectado via ${prov}!`);

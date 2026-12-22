@@ -34,6 +34,51 @@ function isAllowedAiUrl(rawUrl) {
   return ALLOWED_AI_HOSTS.has(u.hostname.toLowerCase());
 }
 
+function httpGetJson(rawUrl, { headers = {}, timeoutMs = 20000 } = {}) {
+  return new Promise((resolve, reject) => {
+    if (!isAllowedAiUrl(rawUrl)) {
+      return reject(new Error('Endpoint de IA não permitido por política de segurança.'));
+    }
+    const u = new URL(rawUrl);
+    const client = u.protocol === 'http:' ? http : https;
+    const req = client.get(u, { headers, timeout: timeoutMs }, (res) => {
+      let size = 0;
+      const chunks = [];
+      res.on('data', (c) => {
+        size += c.length;
+        if (size > 2 * 1024 * 1024) {
+          res.destroy(new Error('Resposta de modelos excedeu limite.'));
+          return;
+        }
+        chunks.push(c);
+      });
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '');
+        let parsed = null;
+        try {
+          parsed = JSON.parse(text);
+        } catch {}
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          const msg = parsed?.error?.message || parsed?.message || `HTTP ${res.statusCode}`;
+          const err = new Error(msg);
+          err.statusCode = res.statusCode;
+          return reject(err);
+        }
+        resolve(parsed);
+      });
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('Tempo esgotado consultando modelos da IA.')));
+    req.on('error', reject);
+  });
+}
+
+function stripThinkTags(text) {
+  return String(text || '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .trim();
+}
+
 function httpPostRaw(rawUrl, { headers = {}, bodyBuffer, timeoutMs = 45000 } = {}) {
   return new Promise((resolve, reject) => {
     if (!isAllowedAiUrl(rawUrl)) {
@@ -156,6 +201,8 @@ class CopilotService {
     this.db = db;
     this.configFile = path.join(dataDir, 'copilot-config.json');
     this.config = this.loadConfig();
+    this.groqModelCache = { textModels: [], whisperModels: [], fetchedAt: 0 };
+    this.lastUsedModel = '';
   }
 
   loadConfig() {
@@ -171,7 +218,7 @@ class CopilotService {
       geminiApiKey: String(saved.geminiApiKey || process.env.WPP_GEMINI_API_KEY || '').trim(),
       groqApiKey: String(saved.groqApiKey || process.env.WPP_GROQ_API_KEY || '').trim(),
       geminiModel: String(saved.geminiModel || 'gemini-2.5-flash').trim() || 'gemini-2.5-flash',
-      groqModel: String(saved.groqModel || 'llama-3.3-70b-versatile').trim() || 'llama-3.3-70b-versatile',
+      groqModel: String(saved.groqModel || 'auto').trim() || 'auto',
       features: { ...DEFAULT_FEATURES, ...(saved.features || {}) },
     };
   }
@@ -205,6 +252,7 @@ class CopilotService {
     }
 
     this.config = next;
+    this.groqModelCache = { textModels: [], whisperModels: [], fetchedAt: 0 };
     if (!fs.existsSync(this.dataDir)) fs.mkdirSync(this.dataDir, { recursive: true });
     fs.writeFileSync(this.configFile, JSON.stringify(this.config, null, 2), { mode: 0o600 });
     return this.getPublicState();
@@ -266,95 +314,225 @@ class CopilotService {
 
   async callGemini({ systemPrompt, userPrompt, inlineData = null, temperature = 0.25, jsonMode = false }) {
     const base = this.getGeminiBase();
-    const model = encodeURIComponent(this.config.geminiModel || 'gemini-2.5-flash');
-    const url = `${base}/v1beta/models/${model}:generateContent`;
+    const candidates = Array.from(
+      new Set([this.config.geminiModel || 'gemini-2.5-flash', 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'])
+    );
     const parts = [];
     if (inlineData) {
       parts.push({ inline_data: { mime_type: inlineData.mimeType, data: inlineData.base64 } });
     }
     parts.push({ text: userPrompt });
 
-    const body = {
-      system_instruction: { parts: [{ text: systemPrompt }] },
-      contents: [{ role: 'user', parts }],
-      generationConfig: {
-        temperature,
-        maxOutputTokens: 1200,
-        ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
-      },
-    };
-    const data = await httpPostRaw(url, {
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': this.config.geminiApiKey,
-      },
-      bodyBuffer: Buffer.from(JSON.stringify(body), 'utf8'),
-    });
-    const text =
-      data?.candidates?.[0]?.content?.parts
-        ?.map((p) => p.text || '')
-        .join('\n')
-        .trim() || '';
-    if (!text) throw new Error('Gemini retornou resposta vazia.');
-    return text;
+    let lastErr = null;
+    for (const mdl of candidates) {
+      const url = `${base}/v1beta/models/${encodeURIComponent(mdl)}:generateContent`;
+      const body = {
+        system_instruction: { parts: [{ text: systemPrompt }] },
+        contents: [{ role: 'user', parts }],
+        generationConfig: {
+          temperature,
+          maxOutputTokens: 1200,
+          ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
+        },
+      };
+      try {
+        const data = await httpPostRaw(url, {
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': this.config.geminiApiKey,
+          },
+          bodyBuffer: Buffer.from(JSON.stringify(body), 'utf8'),
+        });
+        const text =
+          data?.candidates?.[0]?.content?.parts
+            ?.map((p) => p.text || '')
+            .join('\n')
+            .trim() || '';
+        if (!text) throw new Error('Gemini retornou resposta vazia.');
+        this.lastUsedModel = mdl;
+        return text;
+      } catch (err) {
+        lastErr = err;
+        const msg = String(err?.message || '');
+        if (err?.statusCode === 404 || /not found|does not exist|deprecated/i.test(msg)) continue;
+        throw err;
+      }
+    }
+    throw lastErr || new Error('Nenhum modelo Gemini disponível.');
+  }
+
+  async resolveGroqModels(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && this.groqModelCache.textModels.length && now - this.groqModelCache.fetchedAt < 6 * 60 * 60 * 1000) {
+      return this.groqModelCache;
+    }
+
+    const preferredText = [
+      'openai/gpt-oss-20b',
+      'openai/gpt-oss-120b',
+      'llama-3.3-70b-versatile',
+      'llama-3.1-8b-instant',
+      'meta-llama/llama-4-scout-17b-16e-instruct',
+      'meta-llama/llama-4-maverick-17b-128e-instruct',
+      'qwen/qwen3-32b',
+    ];
+    const preferredWhisper = ['whisper-large-v3-turbo', 'whisper-large-v3'];
+
+    try {
+      const data = await httpGetJson(`${this.getGroqBase()}/openai/v1/models`, {
+        headers: { Authorization: `Bearer ${this.config.groqApiKey}` },
+      });
+      const activeIds = (Array.isArray(data?.data) ? data.data : [])
+        .filter((m) => m && m.id && m.active !== false)
+        .map((m) => String(m.id));
+
+      const isExcludedText = (id) =>
+        /whisper|guard|safeguard|tts|playai|orpheus|embed|rerank|compound|moderation|speech|audio/i.test(id);
+
+      const liveText = activeIds.filter((id) => !isExcludedText(id));
+      const rankedText = [];
+      for (const p of preferredText) {
+        if (liveText.includes(p)) rankedText.push(p);
+      }
+      // Also prioritize newer Qwen / GPT-OSS / Llama instruct models returned dynamically by Groq
+      for (const id of liveText) {
+        if (!rankedText.includes(id) && /gpt-oss|qwen|llama|gemma|mistral|deepseek/i.test(id)) rankedText.push(id);
+      }
+      for (const id of liveText) {
+        if (!rankedText.includes(id)) rankedText.push(id);
+      }
+
+      const liveWhisper = activeIds.filter((id) => /whisper/i.test(id));
+      const rankedWhisper = [];
+      for (const p of preferredWhisper) {
+        if (liveWhisper.includes(p)) rankedWhisper.push(p);
+      }
+      for (const id of liveWhisper) {
+        if (!rankedWhisper.includes(id)) rankedWhisper.push(id);
+      }
+
+      this.groqModelCache = {
+        textModels: rankedText.length ? rankedText : preferredText,
+        whisperModels: rankedWhisper.length ? rankedWhisper : preferredWhisper,
+        fetchedAt: now,
+      };
+    } catch {
+      // Fallback gracefully (e.g., unit test mock without /models endpoint)
+      const fallback =
+        this.config.groqModel && this.config.groqModel !== 'auto'
+          ? [this.config.groqModel, ...preferredText.filter((x) => x !== this.config.groqModel)]
+          : preferredText;
+      this.groqModelCache = {
+        textModels: fallback,
+        whisperModels: preferredWhisper,
+        fetchedAt: now,
+      };
+    }
+    return this.groqModelCache;
   }
 
   async callGroqText({ systemPrompt, userPrompt, temperature = 0.25, jsonMode = false }) {
     const base = this.getGroqBase();
     const url = `${base}/openai/v1/chat/completions`;
-    const body = {
-      model: this.config.groqModel || 'llama-3.3-70b-versatile',
-      temperature,
-      max_tokens: 1200,
-      ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-    };
-    const data = await httpPostRaw(url, {
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${this.config.groqApiKey}`,
-      },
-      bodyBuffer: Buffer.from(JSON.stringify(body), 'utf8'),
-    });
-    const text = String(data?.choices?.[0]?.message?.content || '').trim();
-    if (!text) throw new Error('Groq retornou resposta vazia.');
-    return text;
+    const cache = await this.resolveGroqModels(false);
+    const candidates = cache.textModels.slice(0, 5);
+    let lastErr = null;
+
+    for (const mdl of candidates) {
+      const makeRequest = async (useJsonFormat) => {
+        const body = {
+          model: mdl,
+          temperature,
+          max_tokens: 1200,
+          ...(useJsonFormat ? { response_format: { type: 'json_object' } } : {}),
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+        };
+        const data = await httpPostRaw(url, {
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${this.config.groqApiKey}`,
+          },
+          bodyBuffer: Buffer.from(JSON.stringify(body), 'utf8'),
+        });
+        const text = stripThinkTags(data?.choices?.[0]?.message?.content || '');
+        if (!text) throw new Error('Groq retornou resposta vazia.');
+        this.lastUsedModel = mdl;
+        return text;
+      };
+
+      try {
+        return await makeRequest(jsonMode);
+      } catch (err) {
+        lastErr = err;
+        const msg = String(err?.message || '');
+        // Some models reject strict json_object response_format -> retry once without it
+        if (jsonMode && err?.statusCode === 400 && /json|response_format/i.test(msg)) {
+          try {
+            return await makeRequest(false);
+          } catch (err2) {
+            lastErr = err2;
+          }
+        }
+        // If model doesn't exist or was decommissioned, try next live model
+        if (err?.statusCode === 404 || /does not exist|not found|decommissioned|no access|model/i.test(msg)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    // Invalidate cache so next attempt re-fetches fresh list from Groq
+    this.groqModelCache.fetchedAt = 0;
+    throw lastErr || new Error('Nenhum modelo de texto ativo encontrado na sua conta Groq.');
   }
 
   async callGroqWhisper({ fileBuffer, filename, mimeType }) {
     const base = this.getGroqBase();
     const url = `${base}/openai/v1/audio/transcriptions`;
-    const boundary = '----CentralZapBoundary' + crypto.randomBytes(8).toString('hex');
-    const crlf = '\r\n';
-    const chunks = [];
-    const addField = (name, val) => {
-      chunks.push(Buffer.from(`--${boundary}${crlf}Content-Disposition: form-data; name="${name}"${crlf}${crlf}${val}${crlf}`, 'utf8'));
-    };
-    addField('model', 'whisper-large-v3-turbo');
-    addField('language', 'pt');
-    addField('response_format', 'json');
-    chunks.push(
-      Buffer.from(
-        `--${boundary}${crlf}Content-Disposition: form-data; name="file"; filename="${filename}"${crlf}Content-Type: ${mimeType}${crlf}${crlf}`,
-        'utf8'
-      )
-    );
-    chunks.push(fileBuffer);
-    chunks.push(Buffer.from(`${crlf}--${boundary}--${crlf}`, 'utf8'));
+    const cache = await this.resolveGroqModels(false);
+    const candidates = cache.whisperModels.slice(0, 3);
+    let lastErr = null;
 
-    const data = await httpPostRaw(url, {
-      headers: {
-        'Content-Type': `multipart/form-data; boundary=${boundary}`,
-        Authorization: `Bearer ${this.config.groqApiKey}`,
-      },
-      bodyBuffer: Buffer.concat(chunks),
-    });
-    const text = String(data?.text || '').trim();
-    if (!text) throw new Error('Whisper não detectou fala neste áudio.');
-    return text;
+    for (const mdl of candidates) {
+      const boundary = '----CentralZapBoundary' + crypto.randomBytes(8).toString('hex');
+      const crlf = '\r\n';
+      const chunks = [];
+      const addField = (name, val) => {
+        chunks.push(Buffer.from(`--${boundary}${crlf}Content-Disposition: form-data; name="${name}"${crlf}${crlf}${val}${crlf}`, 'utf8'));
+      };
+      addField('model', mdl);
+      addField('language', 'pt');
+      addField('response_format', 'json');
+      chunks.push(
+        Buffer.from(
+          `--${boundary}${crlf}Content-Disposition: form-data; name="file"; filename="${filename}"${crlf}Content-Type: ${mimeType}${crlf}${crlf}`,
+          'utf8'
+        )
+      );
+      chunks.push(fileBuffer);
+      chunks.push(Buffer.from(`${crlf}--${boundary}--${crlf}`, 'utf8'));
+
+      try {
+        const data = await httpPostRaw(url, {
+          headers: {
+            'Content-Type': `multipart/form-data; boundary=${boundary}`,
+            Authorization: `Bearer ${this.config.groqApiKey}`,
+          },
+          bodyBuffer: Buffer.concat(chunks),
+        });
+        const text = String(data?.text || '').trim();
+        if (!text) throw new Error('Whisper não detectou fala neste áudio.');
+        return text;
+      } catch (err) {
+        lastErr = err;
+        const msg = String(err?.message || '');
+        if (err?.statusCode === 404 || /does not exist|not found|decommissioned/i.test(msg)) continue;
+        throw err;
+      }
+    }
+    throw lastErr || new Error('Nenhum modelo Whisper disponível na Groq.');
   }
 
   friendlyAiError(err) {
@@ -408,7 +586,7 @@ class CopilotService {
       userPrompt: 'Teste de conexão do CentralZap 24h.',
       temperature: 0,
     });
-    return { ok: true, provider, reply: text.slice(0, 40) };
+    return { ok: true, provider, model: this.lastUsedModel || '', reply: text.slice(0, 40) };
   }
 
   async transcribeAudio({ waId, mediaUrl, mediaMime, contactName = 'Contato' }) {
