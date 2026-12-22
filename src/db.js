@@ -226,6 +226,23 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts(session_name, phone);
   CREATE INDEX IF NOT EXISTS idx_pinned_status_created ON pinned_notes(status, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_pinned_wa_id ON pinned_notes(wa_id);
+
+  CREATE TABLE IF NOT EXISTS ai_cache (
+    cache_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT '',
+    result_json TEXT NOT NULL DEFAULT '{}',
+    provider TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS condo_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    keywords TEXT NOT NULL DEFAULT '',
+    rules_text TEXT NOT NULL DEFAULT '',
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL
+  );
 `);
 
 // --- Lightweight migrations (safe to run on every boot) ---
@@ -1462,6 +1479,101 @@ function listAuditLogs({ action = 'all', actorUserId = null, sessionName = 'all'
   return { logs, stats: { ...stats, topActor } };
 }
 
+function getAuditLogById(id) {
+  return db.prepare('SELECT * FROM audit_logs WHERE id = ?').get(Number(id)) || null;
+}
+
+function deleteAuditLog(id, { purgeChat = true } = {}) {
+  const row = getAuditLogById(id);
+  if (!row) return null;
+
+  db.prepare('DELETE FROM audit_logs WHERE id = ?').run(row.id);
+
+  let purgedWaId = '';
+  const isMsgDeletion = ['message_delete_everyone', 'message_delete_me', 'message_revoked_remote'].includes(row.action);
+  if (purgeChat && isMsgDeletion && row.wa_id) {
+    const res = db.prepare('DELETE FROM messages WHERE wa_id = ? AND deleted = 1').run(row.wa_id);
+    if (res.changes > 0) purgedWaId = row.wa_id;
+  }
+
+  let orphanMediaUrl = '';
+  if (row.original_media_url && String(row.original_media_url).startsWith('/media/')) {
+    const refMsg = db.prepare('SELECT COUNT(*) AS c FROM messages WHERE media_url = ?').get(row.original_media_url)?.c || 0;
+    const refAud = db.prepare('SELECT COUNT(*) AS c FROM audit_logs WHERE original_media_url = ?').get(row.original_media_url)?.c || 0;
+    const refPin = db.prepare('SELECT COUNT(*) AS c FROM pinned_notes WHERE media_url = ?').get(row.original_media_url)?.c || 0;
+    if (refMsg === 0 && refAud === 0 && refPin === 0) {
+      orphanMediaUrl = row.original_media_url;
+    }
+  }
+
+  return { deleted: row, purgedWaId, orphanMediaUrl };
+}
+
+// --- AI Copilot Cache & Condo Rules (Manual Inteligente dos Condomínios) ---
+function getAiCache(cacheKey) {
+  const row = db.prepare('SELECT * FROM ai_cache WHERE cache_key = ?').get(String(cacheKey || ''));
+  if (!row) return null;
+  try {
+    return {
+      cache_key: row.cache_key,
+      kind: row.kind,
+      provider: row.provider,
+      created_at: row.created_at,
+      result: JSON.parse(row.result_json || '{}'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function setAiCache(cacheKey, kind, resultObj, provider = '') {
+  db.prepare(
+    `INSERT INTO ai_cache (cache_key, kind, result_json, provider, created_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(cache_key) DO UPDATE SET
+       kind = excluded.kind,
+       result_json = excluded.result_json,
+       provider = excluded.provider,
+       created_at = excluded.created_at`
+  ).run(String(cacheKey), String(kind || ''), JSON.stringify(resultObj || {}), String(provider || ''), Date.now());
+}
+
+function listCondoRules() {
+  return db.prepare('SELECT * FROM condo_rules ORDER BY name COLLATE NOCASE ASC, id ASC').all();
+}
+
+function getCondoRuleById(id) {
+  return db.prepare('SELECT * FROM condo_rules WHERE id = ?').get(Number(id)) || null;
+}
+
+function upsertCondoRule({ id = null, name, keywords = '', rules_text = '', updated_by = '' } = {}) {
+  const cleanName = String(name || '').trim().slice(0, 120);
+  const cleanKw = String(keywords || '').trim().slice(0, 300);
+  const cleanRules = String(rules_text || '').trim().slice(0, 4000);
+  if (!cleanName) throw new Error('Informe o nome do condomínio ou manual.');
+  if (!cleanRules) throw new Error('Informe as regras/procedimentos do condomínio.');
+  const now = Date.now();
+  if (id && getCondoRuleById(id)) {
+    db.prepare('UPDATE condo_rules SET name = ?, keywords = ?, rules_text = ?, updated_by = ?, updated_at = ? WHERE id = ?').run(
+      cleanName,
+      cleanKw,
+      cleanRules,
+      String(updated_by || ''),
+      now,
+      Number(id)
+    );
+    return getCondoRuleById(id);
+  }
+  const res = db
+    .prepare('INSERT INTO condo_rules (name, keywords, rules_text, updated_by, updated_at) VALUES (?, ?, ?, ?, ?)')
+    .run(cleanName, cleanKw, cleanRules, String(updated_by || ''), now);
+  return getCondoRuleById(res.lastInsertRowid);
+}
+
+function deleteCondoRule(id) {
+  db.prepare('DELETE FROM condo_rules WHERE id = ?').run(Number(id));
+}
+
 // --- Pinned Notes / Shift Handoff Balloons (Passagem de Plantão) ---
 const VALID_PIN_PRIORITIES = new Set(['urgent', 'warn', 'normal']);
 
@@ -1965,6 +2077,14 @@ module.exports = {
   listMessagesByTicket,
   createAuditLog,
   listAuditLogs,
+  getAuditLogById,
+  deleteAuditLog,
+  getAiCache,
+  setAiCache,
+  listCondoRules,
+  getCondoRuleById,
+  upsertCondoRule,
+  deleteCondoRule,
   getPinnedNoteById,
   listPinnedNotes,
   createPinnedNote,

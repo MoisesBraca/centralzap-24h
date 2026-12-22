@@ -7,6 +7,7 @@ tokens/
 *.db
 .auth.secret
 update-config.json
+copilot-config.json
 server.log
 port.txt
 .env

@@ -1,4 +1,4 @@
-param(
+﻿param(
   [string]$Version = "",
   [string]$Notes = "",
   [switch]$SkipZip
@@ -20,7 +20,8 @@ if ($Version) {
     throw "Versão inválida '$Version'. Use o formato X.Y.Z (ex.: 1.2.0)."
   }
   $pkgObj.version = $cleanVer
-  $pkgObj | ConvertTo-Json -Depth 10 | Set-Content -Path $PkgPath -Encoding UTF8
+  $pkgJson = $pkgObj | ConvertTo-Json -Depth 10
+  [System.IO.File]::WriteAllText($PkgPath, $pkgJson, (New-Object System.Text.UTF8Encoding($false)))
   $AppVersion = $cleanVer
 } else {
   $AppVersion = [string]$pkgObj.version
@@ -109,7 +110,7 @@ if ($LASTEXITCODE -gt 7) {
 
 # Security leak audit inside dist\CentralZap24h before packaging
 $leakFiles = Get-ChildItem -Path $ReleaseDir -Recurse -Force -ErrorAction SilentlyContinue |
-  Where-Object { $_.FullName -match '\\(data|tokens)(\\|$)|\.sqlite|\.auth\.secret|server\.log|update-config\.json' }
+  Where-Object { $_.FullName -match '\\(data|tokens)(\\|$)|\.sqlite|\.auth\.secret|server\.log|update-config\.json|copilot-config\.json' }
 if ($leakFiles -and $leakFiles.Count -gt 0) {
   throw "VAZAMENTO DETECTADO em $ReleaseDir : $($leakFiles[0].FullName)"
 }
@@ -158,7 +159,8 @@ if ($MakeNsis) {
     releasedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     notes      = $releaseNotes
   }
-  $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $ManifestPath -Encoding UTF8
+  $manifestJson = $manifest | ConvertTo-Json -Depth 4
+  [System.IO.File]::WriteAllText($ManifestPath, $manifestJson, (New-Object System.Text.UTF8Encoding($false)))
 } else {
   Write-Warning "NSIS (makensis.exe) não encontrado — pulando geração do Setup.exe."
 }
@@ -171,7 +173,7 @@ if (-not $SkipZip) {
   [System.IO.Compression.ZipFile]::CreateFromDirectory($ReleaseDir, $ZipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
 
   $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
-  $zipLeaks = @($zip.Entries | Where-Object { $_.FullName -match '(^|/|\\)(data|tokens)(/|\\)|\.sqlite|\.auth\.secret|server\.log|update-config\.json' })
+  $zipLeaks = @($zip.Entries | Where-Object { $_.FullName -match '(^|/|\\)(data|tokens)(/|\\)|\.sqlite|\.auth\.secret|server\.log|update-config\.json|copilot-config\.json' })
   $zip.Dispose()
   if ($zipLeaks.Count -gt 0) {
     throw "VAZAMENTO DETECTADO no ZIP: $($zipLeaks[0].FullName)"

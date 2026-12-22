@@ -8,6 +8,7 @@ const { validateWebhookUrl } = require('./urlGuard');
 const { WppManager, MEDIA_DIR, AVATARS_DIR, normalizeRecipient } = require('./wppManager');
 const { showWindowsToast } = require('./winNotify');
 const { AutoUpdater, CURRENT_VERSION } = require('./updater');
+const { CopilotService } = require('./copilot');
 
 const PORT = Number(process.env.PORT || 3456);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -275,6 +276,11 @@ const wpp = new WppManager(broadcast);
 const updater = new AutoUpdater({
   dataDir: db.DATA_DIR,
   onStatusChange: (status) => broadcast('update-status', status),
+});
+const copilot = new CopilotService({
+  dataDir: db.DATA_DIR,
+  mediaDir: MEDIA_DIR,
+  db,
 });
 
 function broadcastTrayEvent(eventName, payload = {}) {
@@ -617,6 +623,8 @@ const server = http.createServer(async (req, res) => {
           auditDeletions24h,
           pinnedNotes: db.listPinnedNotes({ status: 'open', limit: 100 }),
           updateState: updater.getPublicState(),
+          copilotState: copilot.getPublicState(),
+          condoRules: db.listCondoRules(),
         });
       }
 
@@ -1579,6 +1587,28 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
+      const auditDelMatch = pathname.match(/^\/api\/audit-logs\/(\d+)$/);
+      if (req.method === 'DELETE' && auditDelMatch) {
+        if (currentUser.role !== 'admin') {
+          return sendJson(res, 403, { error: 'Apenas supervisores podem excluir registros da auditoria.' });
+        }
+        const auditId = Number(auditDelMatch[1]);
+        const purgeChat = url.searchParams.get('purgeChat') !== 'false';
+        const outcome = db.deleteAuditLog(auditId, { purgeChat });
+        if (!outcome) return sendJson(res, 404, { error: 'Registro de auditoria não encontrado.' });
+
+        if (outcome.orphanMediaUrl) {
+          try {
+            const orphanPath = path.join(MEDIA_DIR, path.basename(outcome.orphanMediaUrl));
+            if (fs.existsSync(orphanPath)) fs.unlinkSync(orphanPath);
+          } catch {}
+        }
+        if (outcome.purgedWaId) {
+          broadcast('audit-purged', { auditId, wa_id: outcome.purgedWaId });
+        }
+        return sendJson(res, 200, { ok: true, id: auditId, purgedWaId: outcome.purgedWaId });
+      }
+
       if (req.method === 'GET' && pathname === '/api/audit-logs/export') {
         if (!db.hasPermission(currentUser, 'can_view_audit')) {
           return sendJson(res, 403, { error: 'Acesso restrito a perfis com permissão de auditoria.' });
@@ -1654,6 +1684,230 @@ const server = http.createServer(async (req, res) => {
         });
         res.end(csv);
         return;
+      }
+
+      // Copiloto Interno de IA (R$ 0/mês — Gemini Free + Groq Free + Manual dos Condomínios)
+      if (req.method === 'GET' && pathname === '/api/copilot/status') {
+        return sendJson(res, 200, {
+          copilot: copilot.getPublicState(),
+          condoRules: db.listCondoRules(),
+        });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/copilot/config') {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas supervisores podem configurar o Copiloto IA.' });
+        const body = await readJsonBody(req, 24 * 1024);
+        try {
+          const stateOut = copilot.saveConfig(body);
+          broadcast('copilot-updated', stateOut);
+          return sendJson(res, 200, { copilot: stateOut });
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/copilot/test') {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas supervisores podem testar a conexão IA.' });
+        try {
+          const result = await copilot.testConnection();
+          return sendJson(res, 200, result);
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+      }
+
+      if (req.method === 'GET' && pathname === '/api/condo-rules') {
+        return sendJson(res, 200, { condoRules: db.listCondoRules() });
+      }
+      if (req.method === 'POST' && pathname === '/api/condo-rules') {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas supervisores podem editar regras dos condomínios.' });
+        const body = await readJsonBody(req, 32 * 1024);
+        try {
+          const rule = db.upsertCondoRule({
+            id: body.id || null,
+            name: body.name,
+            keywords: body.keywords,
+            rules_text: body.rules_text,
+            updated_by: currentUser.name,
+          });
+          const allRules = db.listCondoRules();
+          broadcast('condo-rules-updated', { condoRules: allRules });
+          return sendJson(res, 200, { rule, condoRules: allRules });
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+      }
+      const condoRuleDel = pathname.match(/^\/api\/condo-rules\/(\d+)$/);
+      if (req.method === 'DELETE' && condoRuleDel) {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas supervisores podem remover regras dos condomínios.' });
+        db.deleteCondoRule(Number(condoRuleDel[1]));
+        const allRules = db.listCondoRules();
+        broadcast('condo-rules-updated', { condoRules: allRules });
+        return sendJson(res, 200, { ok: true, condoRules: allRules });
+      }
+
+      if (req.method === 'POST' && pathname === '/api/copilot/transcribe') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 20, key: 'ai-transcribe' })) return;
+        const body = await readJsonBody(req, 16 * 1024);
+        const waId = String(body.waId || '').trim();
+        if (!waId) return sendJson(res, 400, { error: 'Informe waId do áudio.' });
+        const msg = db.getMessageByWaId(waId);
+        if (!msg) return sendJson(res, 404, { error: 'Mensagem de áudio não encontrada.' });
+        if (msg.deleted && !db.hasPermission(currentUser, 'can_view_audit')) {
+          return sendJson(res, 403, { error: 'Áudio restrito.' });
+        }
+        if (!msg.media_url) return sendJson(res, 400, { error: 'O arquivo de áudio ainda não foi baixado. Sincronize a conversa e tente novamente.' });
+        const tk = msg.ticket_id ? db.getTicketById(msg.ticket_id) : null;
+        try {
+          const result = await copilot.transcribeAudio({
+            waId: msg.wa_id,
+            mediaUrl: msg.media_url,
+            mediaMime: msg.media_mime,
+            contactName: tk?.contact_name || msg.sender_name || 'Contato',
+          });
+          return sendJson(res, 200, { result });
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/copilot/read-photo') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 15, key: 'ai-photo' })) return;
+        const body = await readJsonBody(req, 16 * 1024);
+        const waId = String(body.waId || '').trim();
+        if (!waId) return sendJson(res, 400, { error: 'Informe waId da foto.' });
+        const msg = db.getMessageByWaId(waId);
+        if (!msg) return sendJson(res, 404, { error: 'Foto não encontrada.' });
+        if (msg.deleted && !db.hasPermission(currentUser, 'can_view_audit')) {
+          return sendJson(res, 403, { error: 'Foto restrita.' });
+        }
+        if (!msg.media_url) return sendJson(res, 400, { error: 'Arquivo de imagem ainda não disponível.' });
+        const tk = msg.ticket_id ? db.getTicketById(msg.ticket_id) : null;
+        try {
+          const result = await copilot.readPhoto({
+            waId: msg.wa_id,
+            mediaUrl: msg.media_url,
+            mediaMime: msg.media_mime,
+            contactName: tk?.contact_name || msg.sender_name || 'Contato',
+          });
+          return sendJson(res, 200, { result });
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/copilot/suggest') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 25, key: 'ai-suggest' })) return;
+        const body = await readJsonBody(req, 16 * 1024);
+        const tk = db.getTicketById(Number(body.ticketId || 0));
+        if (!tk) return sendJson(res, 404, { error: 'Conversa não encontrada.' });
+        const msgs = db.listMessagesByTicket(tk.id, 30, false);
+        try {
+          const result = await copilot.suggestReply({
+            contactName: tk.contact_name || tk.contact_phone || 'Contato',
+            messages: msgs,
+            condoRules: db.listCondoRules(),
+            tone: body.tone === 'diplomatic' ? 'diplomatic' : 'normal',
+          });
+          return sendJson(res, 200, result);
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/copilot/improve') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 25, key: 'ai-improve' })) return;
+        const body = await readJsonBody(req, 16 * 1024);
+        const tk = body.ticketId ? db.getTicketById(Number(body.ticketId)) : null;
+        try {
+          const result = await copilot.improveText({
+            draftText: body.text,
+            tone: body.tone === 'diplomatic' ? 'diplomatic' : 'normal',
+            contactName: tk?.contact_name || '',
+          });
+          return sendJson(res, 200, result);
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/copilot/summarize') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 20, key: 'ai-summarize' })) return;
+        const body = await readJsonBody(req, 16 * 1024);
+        const tk = db.getTicketById(Number(body.ticketId || 0));
+        if (!tk) return sendJson(res, 404, { error: 'Conversa não encontrada.' });
+        const msgs = db.listMessagesByTicket(tk.id, 40, false);
+        try {
+          const result = await copilot.summarizeChat({
+            contactName: tk.contact_name || tk.contact_phone || 'Contato',
+            sessionLabel: tk.session_label || tk.session_name,
+            messages: msgs,
+            condoRules: db.listCondoRules(),
+          });
+          return sendJson(res, 200, { result });
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/copilot/occurrence') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 15, key: 'ai-occurrence' })) return;
+        const body = await readJsonBody(req, 16 * 1024);
+        const tk = db.getTicketById(Number(body.ticketId || 0));
+        if (!tk) return sendJson(res, 404, { error: 'Conversa não encontrada.' });
+        const msgs = db.listMessagesByTicket(tk.id, 50, false);
+        try {
+          const result = await copilot.generateOccurrence({
+            contactName: tk.contact_name || tk.contact_phone || 'Contato',
+            contactPhone: tk.contact_phone || '',
+            sessionLabel: tk.session_label || tk.session_name,
+            messages: msgs,
+            operatorName: currentUser.name,
+          });
+          return sendJson(res, 200, result);
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/copilot/shift-summary') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 15, key: 'ai-shift' })) return;
+        try {
+          const openPins = db.listPinnedNotes({ status: 'open', limit: 30 });
+          const unreadTickets = db.listTickets({ status: 'all' }).filter((t) => Number(t.unread_count || 0) > 0);
+          const result = await copilot.generateShiftSummary({
+            openPins,
+            unreadTickets,
+            operatorName: currentUser.name,
+          });
+          return sendJson(res, 200, result);
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/copilot/ask') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 25, key: 'ai-ask' })) return;
+        const body = await readJsonBody(req, 16 * 1024);
+        let activeContext = '';
+        if (body.ticketId) {
+          const tk = db.getTicketById(Number(body.ticketId));
+          if (tk) {
+            const msgs = db.listMessagesByTicket(tk.id, 15, false);
+            activeContext = `Contato: ${tk.contact_name || tk.contact_phone}\n` +
+              msgs.map((m) => `${m.from_me ? 'Portaria' : tk.contact_name}: ${m.body || `[${m.type}]`}`).join('\n');
+          }
+        }
+        try {
+          const result = await copilot.askCondoAssistant({
+            question: body.question,
+            condoRules: db.listCondoRules(),
+            activeContext,
+          });
+          return sendJson(res, 200, result);
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
       }
 
       // System Auto-Update (GitHub Releases — igual ID Pulse)

@@ -70,6 +70,10 @@
     pinDraft: null,
     pendingHighlightWaId: null,
     updateState: null,
+    copilotState: null,
+    condoRules: [],
+    aiInlineCache: {}, // waId -> transcription/photo result for immediate re-render
+    aiResultCtx: null, // { copyText, ticketId, suggestedPinNote, urgency }
   };
 
   function isAdmin() {
@@ -181,6 +185,10 @@
     state.pinOverlay = null;
     state.pinDraft = null;
     state.pendingHighlightWaId = null;
+    state.copilotState = null;
+    state.condoRules = [];
+    state.aiInlineCache = {};
+    state.aiResultCtx = null;
     state.contacts = [];
     state.activeTicketId = null;
     state.messages = [];
@@ -200,6 +208,8 @@
     $('accountModal')?.classList.add('hidden');
     $('editUserModal')?.classList.add('hidden');
     $('updateModal')?.classList.add('hidden');
+    $('copilotModal')?.classList.add('hidden');
+    $('aiResultModal')?.classList.add('hidden');
     $('pinModal')?.classList.add('hidden');
     $('pinOverlay')?.classList.add('hidden');
     $('pinBar')?.classList.add('hidden');
@@ -458,11 +468,14 @@
       state.autoRules = boot.autoRules || [];
       state.pinnedNotes = boot.pinnedNotes || [];
       state.updateState = boot.updateState || null;
+      state.copilotState = boot.copilotState || null;
+      state.condoRules = boot.condoRules || [];
       state.auditBadgeCount = can('can_view_audit') ? Number(boot.auditDeletions24h || 0) : 0;
 
       applyRoleUI();
       renderPinBar();
       renderUpdateUI();
+      renderCopilotUI();
       populateSessionSelectors();
       if (can('can_manage_sessions')) renderConnections();
       if (can('can_manage_replies')) renderAutoRules();
@@ -775,6 +788,35 @@
     es.addEventListener('open-update-modal', (e) => {
       const data = JSON.parse(e.data || '{}');
       openUpdateModal(Boolean(data.check));
+    });
+
+    es.addEventListener('copilot-updated', (e) => {
+      const c = JSON.parse(e.data || '{}');
+      if (!c) return;
+      state.copilotState = c;
+      renderCopilotUI();
+      if (state.activeTicketId) renderMessages();
+      if (state.splitMode) renderSplitPanes(false);
+    });
+
+    es.addEventListener('condo-rules-updated', (e) => {
+      const data = JSON.parse(e.data || '{}');
+      state.condoRules = data.condoRules || [];
+      renderCondoRulesList();
+    });
+
+    es.addEventListener('audit-purged', (e) => {
+      const { wa_id } = JSON.parse(e.data || '{}');
+      if (wa_id) {
+        state.messages = state.messages.filter((m) => m.wa_id !== wa_id);
+        state.splitPanes.forEach((p) => {
+          p.messages = p.messages.filter((m) => m.wa_id !== wa_id);
+        });
+        document.querySelectorAll('[data-msg-row]').forEach((row) => {
+          if (row.dataset.msgRow === wa_id) row.remove();
+        });
+      }
+      if ($('view-audit')?.classList.contains('active')) loadAuditLogs();
     });
 
     es.addEventListener('permissions-updated', async (e) => {
@@ -1785,6 +1827,28 @@
     const pinTag = openPin
       ? `<span class="msg-pin-tag" data-open-pin-id="${openPin.id}" title="Mensagem salva no topo por ${esc(openPin.created_by_name)}">📌 Salva no topo</span>`
       : '';
+    const cop = state.copilotState;
+    const isAudioMsg =
+      !isDeleted &&
+      !isTmp &&
+      Boolean(m.media_url) &&
+      (String(m.media_mime || '').startsWith('audio/') || m.type === 'ptt' || m.type === 'audio');
+    const isPhotoMsg =
+      !isDeleted &&
+      !isTmp &&
+      Boolean(m.media_url) &&
+      (String(m.media_mime || '').startsWith('image/') || m.type === 'image');
+    const showTranscribeBtn = Boolean(isAudioMsg && cop?.ready && cop?.features?.transcribe);
+    const showPhotoBtn = Boolean(isPhotoMsg && cop?.ready && cop?.features?.readPhoto && cop?.hasGeminiKey);
+    const cachedAi = m.wa_id ? state.aiInlineCache[m.wa_id] : null;
+    const aiInlineHtml =
+      showTranscribeBtn || showPhotoBtn || cachedAi
+        ? `<div class="ai-inline-bar">
+            ${showTranscribeBtn ? `<button type="button" class="ai-inline-btn" data-ai-transcribe="${esc(m.wa_id)}">${cachedAi?.kind === 'transcribe' ? '✅ Transcrito' : '✨ Transcrever Áudio'}</button>` : ''}
+            ${showPhotoBtn ? `<button type="button" class="ai-inline-btn" data-ai-photo="${esc(m.wa_id)}">${cachedAi?.kind === 'photo' ? '✅ Foto lida' : '✨ Ler Foto'}</button>` : ''}
+          </div>
+          <div class="ai-inline-slot" data-ai-slot="${esc(m.wa_id)}">${cachedAi ? buildAiInlineCardHtml(m.wa_id, cachedAi) : ''}</div>`
+        : '';
 
     if (showAudit) {
       const scopeTxt = formatDeleteScope(m.deleted_scope);
@@ -1825,6 +1889,7 @@
           ${quotedHtml}
           <div class="msg-media-slot" data-media-for="${esc(m.wa_id)}">${mediaHtml}</div>
           ${hideGenericBody ? '' : `<div class="msg-text">${esc(isDeleted ? '🚫 Mensagem apagada' : displayBody(m.body))}</div>`}
+          ${aiInlineHtml}
           <div class="msg-foot">
             ${pinTag}
             ${opTag}
@@ -2187,6 +2252,43 @@
           await api(`/api/tickets/${ctx.ticketId}/react`, 'POST', { waId, reaction: '' });
         } catch (err) {
           toast(err.message, true);
+        }
+        return;
+      }
+
+      const aiTrBtn = e.target.closest('[data-ai-transcribe]');
+      if (aiTrBtn) {
+        e.stopPropagation();
+        await handleInlineAiMedia(aiTrBtn, aiTrBtn.dataset.aiTranscribe, 'transcribe', box);
+        return;
+      }
+
+      const aiPhBtn = e.target.closest('[data-ai-photo]');
+      if (aiPhBtn) {
+        e.stopPropagation();
+        await handleInlineAiMedia(aiPhBtn, aiPhBtn.dataset.aiPhoto, 'photo', box);
+        return;
+      }
+
+      const aiCopy = e.target.closest('[data-ai-copy]');
+      if (aiCopy) {
+        e.stopPropagation();
+        try {
+          await navigator.clipboard.writeText(aiCopy.dataset.aiCopy || '');
+          toast(`📋 Copiado: ${aiCopy.dataset.aiCopy}`);
+        } catch {}
+        return;
+      }
+
+      const aiPinBtn = e.target.closest('[data-ai-pin-wa]');
+      if (aiPinBtn) {
+        e.stopPropagation();
+        const waId = aiPinBtn.dataset.aiPinWa;
+        const msg = ctx.messages.find((m) => m.wa_id === waId);
+        const cached = state.aiInlineCache[waId];
+        if (msg) {
+          openPinModalForMessages(ctx.ticketId, [msg]);
+          if (cached?.summary && $('pinNoteInput')) $('pinNoteInput').value = cached.summary;
         }
         return;
       }
@@ -2925,6 +3027,9 @@
     const info = getSessionInfo(pane.session);
     const activeTicket = state.allTickets.find((t) => t.id === pane.ticketId);
     const sh = activeTicket ? presenceHeaderInfo(activeTicket) : { text: '', kind: '' };
+    const copReady = Boolean(state.copilotState?.ready);
+    const showSplitSum = Boolean(copReady && (state.copilotState?.features?.summarize || state.copilotState?.features?.occurrence));
+    const showSplitComp = Boolean(copReady && (state.copilotState?.features?.suggest || state.copilotState?.features?.improve));
 
     container.innerHTML = `
       <div class="split-pane-head">
@@ -2958,6 +3063,7 @@
                   </div>
                 </div>
                 <div class="row-gap">
+                  ${showSplitSum ? `<button id="splitAiSum${idx}" type="button" class="btn chat-ai-btn sm" title="Resumir conversa ou gerar ocorrência (Copiloto IA)">✨</button>` : ''}
                   <button id="splitSync${idx}" class="btn icon-btn sm-icon" title="Sincronizar">${ICON_SYNC}</button>
                 </div>
               </div>
@@ -2989,6 +3095,7 @@
               </div>
               <div class="chat-composer">
                 <input id="splitFile${idx}" type="file" class="hidden" />
+                ${showSplitComp ? `<button id="splitAiComp${idx}" type="button" class="btn ai-compose-btn" title="Copiloto IA: clique com o campo vazio para Sugerir Resposta, ou com texto para Melhorar (Shift+Clique = Tom Diplomático)">✨</button>` : ''}
                 <button id="splitEmoji${idx}" type="button" class="btn icon-btn" title="Emojis">${ICON_EMOJI}</button>
                 <button id="splitAttach${idx}" class="btn icon-btn" title="Anexar arquivo">${ICON_ATTACH}</button>
                 <input id="splitInput${idx}" type="text" placeholder="Responder em ${esc(info.label)}..." />
@@ -3028,6 +3135,17 @@
     if (activeTicket) {
       updateSplitMessagesDOM(idx);
       document.getElementById(`splitSync${idx}`).addEventListener('click', () => selectSplitTicket(idx, activeTicket.id, true));
+      document.getElementById(`splitAiSum${idx}`)?.addEventListener('click', () => {
+        if (state.copilotState?.features?.summarize) runChatSummary(activeTicket.id);
+        else runChatOccurrence(activeTicket.id);
+      });
+      document.getElementById(`splitAiComp${idx}`)?.addEventListener('click', (e) => {
+        runComposeAssist(activeTicket.id, document.getElementById(`splitInput${idx}`), e.currentTarget, Boolean(e.shiftKey));
+      });
+      document.getElementById(`splitAiComp${idx}`)?.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        runComposeAssist(activeTicket.id, document.getElementById(`splitInput${idx}`), e.currentTarget, true);
+      });
       document.getElementById(`splitCancelReply${idx}`).addEventListener('click', () => {
         pane.replyTo = null;
         document.getElementById(`splitReply${idx}`).classList.add('hidden');
@@ -3912,6 +4030,9 @@
       !$('editPhoneModal')?.classList.contains('hidden') ||
       !$('forwardModal')?.classList.contains('hidden') ||
       !$('pinModal')?.classList.contains('hidden') ||
+      !$('copilotModal')?.classList.contains('hidden') ||
+      !$('aiResultModal')?.classList.contains('hidden') ||
+      !$('updateModal')?.classList.contains('hidden') ||
       !$('accountModal')?.classList.contains('hidden')
     ) return;
 
@@ -4365,14 +4486,13 @@
               ${mediaHtml}
             </div>
 
-            ${
-              r.ticket_id
-                ? `<div class="audit-entry-foot">
-                    <span class="mono">ID WhatsApp: ${esc(String(r.wa_id || '').slice(-22))}</span>
-                    <button type="button" class="btn secondary sm" data-audit-ticket="${r.ticket_id}">Abrir conversa →</button>
-                  </div>`
-                : ''
-            }
+            <div class="audit-entry-foot">
+              <span class="mono">${r.wa_id ? `ID WhatsApp: ${esc(String(r.wa_id).slice(-22))}` : `Registro #${r.id}`}</span>
+              <div class="row-gap">
+                ${r.ticket_id ? `<button type="button" class="btn secondary sm" data-audit-ticket="${r.ticket_id}">Abrir conversa →</button>` : ''}
+                ${isAdmin() ? `<button type="button" class="btn danger sm" data-audit-del="${r.id}" title="Excluir definitivamente este registro da auditoria${isDeletion ? ' e remover o balão apagado do chat' : ''}">🗑️ Excluir</button>` : ''}
+              </div>
+            </div>
           </div>
         `;
       })
@@ -4384,6 +4504,28 @@
         const tk = state.allTickets.find((x) => x.id === tid);
         if (tk) openTicketDirect(tk);
         else toast('Conversa não está carregada na lista atual.', true);
+      });
+    });
+
+    listEl.querySelectorAll('[data-audit-del]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = Number(btn.dataset.auditDel);
+        if (
+          !confirm(
+            'Confirmar exclusão definitiva deste registro da auditoria?\n\nSe for uma mensagem apagada, o conteúdo e a mídia preservados também serão removidos permanentemente da auditoria e do chat.'
+          )
+        ) {
+          return;
+        }
+        btn.disabled = true;
+        try {
+          await api(`/api/audit-logs/${id}?purgeChat=true`, 'DELETE');
+          toast('Registro excluído definitivamente da auditoria!');
+          await loadAuditLogs();
+        } catch (err) {
+          btn.disabled = false;
+          toast(err.message, true);
+        }
       });
     });
   }
@@ -4723,6 +4865,14 @@
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if (emojiState.open) closeEmojiPicker();
+      if (!$('aiResultModal')?.classList.contains('hidden')) {
+        $('aiResultModal').classList.add('hidden');
+        return;
+      }
+      if (!$('copilotModal')?.classList.contains('hidden')) {
+        $('copilotModal').classList.add('hidden');
+        return;
+      }
       if (!$('updateModal')?.classList.contains('hidden')) {
         $('updateModal').classList.add('hidden');
         return;
@@ -5663,6 +5813,505 @@
     ) {
       closePinOverlay();
     }
+  });
+
+  // --- COPILOTO INTERNO DE IA (R$ 0/MÊS — GEMINI + GROQ + MANUAL DOS CONDOMÍNIOS) ---
+  function buildAiInlineCardHtml(waId, item) {
+    if (!item) return '';
+    const chips = Array.isArray(item.extracted) && item.extracted.length
+      ? `<div class="ai-inline-chips">${item.extracted
+          .map(
+            (x) =>
+              `<button type="button" class="ai-copy-chip" data-ai-copy="${esc(x.value)}" title="Clique para copiar">${esc(x.label)}: <strong>${esc(x.value)}</strong> 📋</button>`
+          )
+          .join('')}</div>`
+      : '';
+    const provTag = item.provider === 'groq' ? 'Groq Grátis' : 'Gemini Grátis';
+    const cacheTag = item.cached ? ' • cache' : '';
+    return `
+      <div class="ai-inline-card">
+        <div class="ai-inline-head">
+          <span>✨ ${item.kind === 'photo' ? 'Leitura da Foto' : 'Transcrição do Copiloto'}</span>
+          <span>${esc(provTag)}${cacheTag}</span>
+        </div>
+        ${item.summary ? `<div class="ai-inline-summary"><strong>📌 Resumo:</strong> ${esc(item.summary)}</div>` : ''}
+        ${item.transcript ? `<div><strong>Texto:</strong> ${esc(item.transcript)}</div>` : ''}
+        ${chips}
+        <div class="row-gap" style="justify-content:flex-end">
+          <button type="button" class="btn pin-action-btn sm" data-ai-pin-wa="${esc(waId)}">📌 Mandar p/ Plantão</button>
+        </div>
+      </div>
+    `;
+  }
+
+  async function handleInlineAiMedia(btn, waId, kind, box) {
+    if (!waId) return;
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = kind === 'photo' ? '⏳ Lendo foto...' : '⏳ Transcrevendo...';
+    try {
+      const endpoint = kind === 'photo' ? '/api/copilot/read-photo' : '/api/copilot/transcribe';
+      const res = await api(endpoint, 'POST', { waId });
+      const data = { ...(res.result || {}), kind };
+      state.aiInlineCache[waId] = data;
+      const slot = Array.from(box.querySelectorAll('[data-ai-slot]')).find((s) => s.dataset.aiSlot === waId);
+      if (slot) slot.innerHTML = buildAiInlineCardHtml(waId, data);
+      btn.textContent = kind === 'photo' ? '✅ Foto lida' : '✅ Transcrito';
+      toast(data.cached ? '✨ Carregado do cache local (R$ 0)!' : '✨ Concluído pelo Copiloto!');
+    } catch (err) {
+      btn.textContent = orig;
+      toast(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function renderCopilotUI() {
+    const c = state.copilotState || {};
+    const ready = Boolean(c.ready);
+    const f = c.features || {};
+
+    $('btnTopCopilot')?.classList.toggle('is-ready', ready);
+    $('btnChatAiSummary')?.classList.toggle('hidden', !(ready && (f.summarize || f.occurrence)));
+    $('btnAiCompose')?.classList.toggle('hidden', !(ready && (f.suggest || f.improve)));
+    $('btnPinShiftSummary')?.classList.toggle('hidden', !(ready && f.shiftSummary));
+
+    const pill = $('copilotStatusPill');
+    if (pill) {
+      if (ready) {
+        const provs = [c.hasGeminiKey ? 'Gemini' : '', c.hasGroqKey ? 'Groq' : ''].filter(Boolean).join(' + ');
+        pill.textContent = `Ativo (${provs} • R$ 0)`;
+        pill.className = 'pill ok';
+      } else if (!c.enabled) {
+        pill.textContent = 'Desativado';
+        pill.className = 'pill';
+      } else {
+        pill.textContent = 'Aguardando chave grátis';
+        pill.className = 'pill warn';
+      }
+    }
+
+    const admin = isAdmin();
+    $('btnCopTabConfig')?.classList.toggle('hidden', !admin);
+    $('copRuleEditor')?.classList.toggle('hidden', !admin);
+    $('btnCopClearGemini')?.classList.toggle('hidden', !c.hasGeminiKey);
+    $('btnCopClearGroq')?.classList.toggle('hidden', !c.hasGroqKey);
+  }
+
+  function switchCopilotTab(tabName) {
+    const isAssist = tabName === 'assist';
+    const isRules = tabName === 'rules';
+    const isCfg = tabName === 'config' && isAdmin();
+    $('btnCopTabAssist')?.classList.toggle('active', isAssist);
+    $('btnCopTabRules')?.classList.toggle('active', isRules);
+    $('btnCopTabConfig')?.classList.toggle('active', isCfg);
+    $('copPanelAssist')?.classList.toggle('hidden', !isAssist);
+    $('copPanelRules')?.classList.toggle('hidden', !isRules);
+    $('copPanelConfig')?.classList.toggle('hidden', !isCfg);
+  }
+
+  function renderCondoRulesList() {
+    const listEl = $('copRulesList');
+    if (!listEl) return;
+    const rules = state.condoRules || [];
+    const admin = isAdmin();
+    if (!rules.length) {
+      listEl.innerHTML = `<div class="empty-hint">${admin ? 'Nenhum manual cadastrado ainda. Cadastre acima as regras dos condomínios para o Copiloto consultar na hora!' : 'Nenhum manual de condomínio cadastrado pelo supervisor.'}</div>`;
+      return;
+    }
+    listEl.innerHTML = rules
+      .map(
+        (r) => `
+      <div class="cop-rule-card">
+        <div class="cop-rule-head">
+          <div>
+            <strong>🏢 ${esc(r.name)}</strong>
+            ${r.keywords ? `<span class="mono" style="margin-left:6px">${esc(r.keywords)}</span>` : ''}
+          </div>
+          ${
+            admin
+              ? `<div class="row-gap">
+                  <button type="button" class="btn secondary sm" data-edit-rule="${r.id}">Editar</button>
+                  <button type="button" class="btn danger sm" data-del-rule="${r.id}">Excluir</button>
+                </div>`
+              : ''
+          }
+        </div>
+        <div class="cop-rule-body">${esc(r.rules_text)}</div>
+      </div>
+    `
+      )
+      .join('');
+
+    listEl.querySelectorAll('[data-edit-rule]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const r = state.condoRules.find((x) => x.id === Number(b.dataset.editRule));
+        if (!r) return;
+        $('copRuleId').value = String(r.id);
+        $('copRuleName').value = r.name || '';
+        $('copRuleKeywords').value = r.keywords || '';
+        $('copRuleText').value = r.rules_text || '';
+        $('btnCopCancelRule')?.classList.remove('hidden');
+        $('copRuleName')?.focus();
+      });
+    });
+
+    listEl.querySelectorAll('[data-del-rule]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        if (!confirm('Remover esta regra de condomínio?')) return;
+        try {
+          const res = await api(`/api/condo-rules/${b.dataset.delRule}`, 'DELETE');
+          state.condoRules = res.condoRules || [];
+          renderCondoRulesList();
+          toast('Regra removida.');
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+    });
+  }
+
+  async function openCopilotModal(defaultTab = null) {
+    try {
+      const res = await api('/api/copilot/status');
+      state.copilotState = res.copilot || state.copilotState;
+      state.condoRules = res.condoRules || state.condoRules;
+    } catch {}
+    const c = state.copilotState || {};
+    const f = c.features || {};
+    if ($('copEnabled')) $('copEnabled').checked = c.enabled !== false;
+    if ($('copPrimaryProvider')) $('copPrimaryProvider').value = c.primaryProvider === 'groq' ? 'groq' : 'gemini';
+    if ($('copGeminiKey')) {
+      $('copGeminiKey').value = '';
+      $('copGeminiKey').placeholder = c.hasGeminiKey ? 'Chave Gemini salva (deixe vazio para manter)' : 'Cole sua chave AIza... (opcional se usar Groq)';
+    }
+    if ($('copGroqKey')) {
+      $('copGroqKey').value = '';
+      $('copGroqKey').placeholder = c.hasGroqKey ? 'Chave Groq salva (deixe vazio para manter)' : 'Cole sua chave gsk_... (opcional — ativa rotação automática)';
+    }
+    if ($('copFeatTranscribe')) $('copFeatTranscribe').checked = f.transcribe !== false;
+    if ($('copFeatSuggest')) $('copFeatSuggest').checked = f.suggest !== false;
+    if ($('copFeatImprove')) $('copFeatImprove').checked = f.improve !== false;
+    if ($('copFeatSummarize')) $('copFeatSummarize').checked = f.summarize !== false;
+    if ($('copFeatOccurrence')) $('copFeatOccurrence').checked = f.occurrence !== false;
+    if ($('copFeatShift')) $('copFeatShift').checked = f.shiftSummary !== false;
+    if ($('copFeatAsk')) $('copFeatAsk').checked = f.ask !== false;
+    if ($('copFeatReadPhoto')) $('copFeatReadPhoto').checked = Boolean(f.readPhoto);
+    if ($('copConfigMsg')) {
+      $('copConfigMsg').textContent = '';
+      $('copConfigMsg').className = 'account-feedback hidden';
+    }
+
+    renderCopilotUI();
+    renderCondoRulesList();
+    const initialTab = defaultTab || (!c.ready && isAdmin() ? 'config' : 'assist');
+    switchCopilotTab(initialTab);
+    $('copilotModal')?.classList.remove('hidden');
+  }
+
+  function showAiResultModal({ title, bodyHtml, copyText, ticketId = null, showOccurrenceBtn = false, suggestedPinNote = '', urgency = 'warn' }) {
+    state.aiResultCtx = { copyText: copyText || '', ticketId, suggestedPinNote, urgency };
+    $('aiResultTitle').textContent = title || 'Copiloto Interno';
+    $('aiResultBody').innerHTML = bodyHtml;
+    $('btnAiResultExtra')?.classList.toggle('hidden', !(showOccurrenceBtn && ticketId && state.copilotState?.features?.occurrence));
+    $('btnAiResultPin')?.classList.toggle('hidden', !ticketId);
+    $('aiResultModal')?.classList.remove('hidden');
+  }
+
+  async function runChatSummary(ticketId) {
+    if (!ticketId) return;
+    toast('✨ Copiloto analisando a conversa...');
+    try {
+      const res = await api('/api/copilot/summarize', 'POST', { ticketId });
+      const r = res.result || {};
+      const copyTxt = `Pedido: ${r.requested}\nRespondido: ${r.answered}\nPendente: ${r.pending}`;
+      showAiResultModal({
+        title: 'Resumo Rápido da Conversa',
+        copyText: copyTxt,
+        ticketId,
+        showOccurrenceBtn: true,
+        suggestedPinNote: r.suggestedPinNote || r.pending || r.requested,
+        urgency: r.urgency || 'warn',
+        bodyHtml: `
+          <div class="cop-sum-block"><strong style="color:#86efac">O que foi pedido:</strong><br/>${esc(r.requested)}</div>
+          <div class="cop-sum-block"><strong style="color:#bae6fd">Já respondido:</strong><br/>${esc(r.answered)}</div>
+          <div class="cop-sum-block"><strong style="color:#fde68a">Pendente:</strong><br/>${esc(r.pending)}</div>
+        `,
+      });
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  async function runChatOccurrence(ticketId) {
+    if (!ticketId) return;
+    toast('📋 Gerando relatório formal de ocorrência...');
+    try {
+      const res = await api('/api/copilot/occurrence', 'POST', { ticketId });
+      showAiResultModal({
+        title: 'Relatório Formal de Ocorrência',
+        copyText: res.report || '',
+        ticketId,
+        showOccurrenceBtn: false,
+        suggestedPinNote: (res.report || '').slice(0, 180),
+        urgency: 'warn',
+        bodyHtml: `<div>${esc(res.report || '')}</div>`,
+      });
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  async function runShiftBulletin() {
+    toast('✨ Montando boletim de passagem de plantão...');
+    try {
+      const res = await api('/api/copilot/shift-summary', 'POST', {});
+      const text = res.bulletin || '';
+      if (!$('copilotModal')?.classList.contains('hidden')) {
+        $('copShiftResult').textContent = text;
+        $('copShiftResult').classList.remove('hidden');
+        $('btnCopyShiftBulletin')?.classList.remove('hidden');
+      } else {
+        showAiResultModal({
+          title: 'Boletim de Passagem de Plantão',
+          copyText: text,
+          bodyHtml: `<div>${esc(text)}</div>`,
+        });
+      }
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  async function runComposeAssist(ticketId, inputEl, btnEl, diplomatic = false) {
+    if (!ticketId || !inputEl) return;
+    const draft = inputEl.value.trim();
+    const isImprove = draft.length > 0;
+    const tone = diplomatic ? 'diplomatic' : 'normal';
+    btnEl?.classList.add('loading');
+    if (btnEl) btnEl.disabled = true;
+    try {
+      if (isImprove) {
+        const res = await api('/api/copilot/improve', 'POST', { text: draft, tone, ticketId });
+        if (res.improved) {
+          inputEl.value = res.improved;
+          inputEl.focus();
+          toast(diplomatic ? '✨ Texto ajustado em tom diplomático! Revise e envie.' : '✨ Texto melhorado! Revise antes de enviar.');
+        }
+      } else {
+        const res = await api('/api/copilot/suggest', 'POST', { ticketId, tone });
+        if (res.suggestion) {
+          inputEl.value = res.suggestion;
+          inputEl.focus();
+          toast(diplomatic ? '✨ Sugestão diplomática preenchida! Revise antes de enviar.' : '✨ Sugestão pronta na caixa! Revise e aperte Enter.');
+        }
+      }
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      btnEl?.classList.remove('loading');
+      if (btnEl) btnEl.disabled = false;
+    }
+  }
+
+  $('btnTopCopilot')?.addEventListener('click', () => openCopilotModal());
+  $('btnCloseCopilotModal')?.addEventListener('click', () => $('copilotModal')?.classList.add('hidden'));
+  $('copilotModal')?.addEventListener('click', (e) => {
+    if (e.target === $('copilotModal')) $('copilotModal').classList.add('hidden');
+  });
+  $('btnCopTabAssist')?.addEventListener('click', () => switchCopilotTab('assist'));
+  $('btnCopTabRules')?.addEventListener('click', () => switchCopilotTab('rules'));
+  $('btnCopTabConfig')?.addEventListener('click', () => switchCopilotTab('config'));
+  $('btnPinShiftSummary')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    runShiftBulletin();
+  });
+  $('btnCopShiftBulletin')?.addEventListener('click', runShiftBulletin);
+  $('btnCopyShiftBulletin')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($('copShiftResult')?.textContent || '');
+      toast('📋 Boletim de turno copiado!');
+    } catch {}
+  });
+
+  $('btnCopAsk')?.addEventListener('click', async () => {
+    const q = ($('copAskInput')?.value || '').trim();
+    if (!q) return toast('Digite sua pergunta para o Copiloto.', true);
+    const btn = $('btnCopAsk');
+    btn.disabled = true;
+    btn.textContent = 'Consultando...';
+    try {
+      const res = await api('/api/copilot/ask', 'POST', { question: q, ticketId: state.activeTicketId || null });
+      $('copAskResult').textContent = res.answer || '';
+      $('copAskResult').classList.remove('hidden');
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Perguntar';
+    }
+  });
+  $('copAskInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      $('btnCopAsk')?.click();
+    }
+  });
+
+  $('btnCopCancelRule')?.addEventListener('click', () => {
+    $('copRuleId').value = '';
+    $('copRuleName').value = '';
+    $('copRuleKeywords').value = '';
+    $('copRuleText').value = '';
+    $('btnCopCancelRule')?.classList.add('hidden');
+  });
+  $('btnCopSaveRule')?.addEventListener('click', async () => {
+    const id = $('copRuleId')?.value ? Number($('copRuleId').value) : null;
+    const name = ($('copRuleName')?.value || '').trim();
+    const keywords = ($('copRuleKeywords')?.value || '').trim();
+    const rules_text = ($('copRuleText')?.value || '').trim();
+    if (!name || !rules_text) return toast('Informe o nome do condomínio e as regras.', true);
+    try {
+      const res = await api('/api/condo-rules', 'POST', { id, name, keywords, rules_text });
+      state.condoRules = res.condoRules || [];
+      $('copRuleId').value = '';
+      $('copRuleName').value = '';
+      $('copRuleKeywords').value = '';
+      $('copRuleText').value = '';
+      $('btnCopCancelRule')?.classList.add('hidden');
+      renderCondoRulesList();
+      toast(`Regra de "${name}" salva no manual do Copiloto!`);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $('btnCopSaveCfg')?.addEventListener('click', async () => {
+    const msgEl = $('copConfigMsg');
+    const payload = {
+      enabled: Boolean($('copEnabled')?.checked),
+      primaryProvider: $('copPrimaryProvider')?.value || 'gemini',
+      features: {
+        transcribe: Boolean($('copFeatTranscribe')?.checked),
+        suggest: Boolean($('copFeatSuggest')?.checked),
+        improve: Boolean($('copFeatImprove')?.checked),
+        summarize: Boolean($('copFeatSummarize')?.checked),
+        occurrence: Boolean($('copFeatOccurrence')?.checked),
+        shiftSummary: Boolean($('copFeatShift')?.checked),
+        ask: Boolean($('copFeatAsk')?.checked),
+        readPhoto: Boolean($('copFeatReadPhoto')?.checked),
+      },
+    };
+    const gk = ($('copGeminiKey')?.value || '').trim();
+    const qk = ($('copGroqKey')?.value || '').trim();
+    if (gk) payload.geminiApiKey = gk;
+    if (qk) payload.groqApiKey = qk;
+    try {
+      const res = await api('/api/copilot/config', 'POST', payload);
+      state.copilotState = res.copilot;
+      if ($('copGeminiKey')) $('copGeminiKey').value = '';
+      if ($('copGroqKey')) $('copGroqKey').value = '';
+      renderCopilotUI();
+      if (state.activeTicketId) renderMessages();
+      if (msgEl) {
+        msgEl.textContent = '✅ Configuração salva! Clique em "Testar Conexão" para validar a chave gratuita.';
+        msgEl.className = 'account-feedback ok';
+      }
+      toast('Configuração do Copiloto salva!');
+    } catch (err) {
+      if (msgEl) {
+        msgEl.textContent = err.message;
+        msgEl.className = 'account-feedback err';
+      }
+      toast(err.message, true);
+    }
+  });
+
+  $('btnCopClearGemini')?.addEventListener('click', async () => {
+    try {
+      const res = await api('/api/copilot/config', 'POST', { geminiApiKey: '__CLEAR__' });
+      state.copilotState = res.copilot;
+      renderCopilotUI();
+      toast('Chave Gemini removida.');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $('btnCopClearGroq')?.addEventListener('click', async () => {
+    try {
+      const res = await api('/api/copilot/config', 'POST', { groqApiKey: '__CLEAR__' });
+      state.copilotState = res.copilot;
+      renderCopilotUI();
+      toast('Chave Groq removida.');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $('btnCopTest')?.addEventListener('click', async () => {
+    const msgEl = $('copConfigMsg');
+    const btn = $('btnCopTest');
+    btn.disabled = true;
+    btn.textContent = 'Testando...';
+    try {
+      const res = await api('/api/copilot/test', 'POST', {});
+      const prov = res.provider === 'groq' ? 'Groq Cloud (Grátis)' : 'Google Gemini (Grátis)';
+      if (msgEl) {
+        msgEl.textContent = `✅ Conexão validada com sucesso via ${prov}! Copiloto pronto para uso.`;
+        msgEl.className = 'account-feedback ok';
+      }
+      toast(`Copiloto conectado via ${prov}!`);
+    } catch (err) {
+      if (msgEl) {
+        msgEl.textContent = `⚠️ ${err.message}`;
+        msgEl.className = 'account-feedback err';
+      }
+      toast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '🔌 Testar Conexão';
+    }
+  });
+
+  $('btnChatAiSummary')?.addEventListener('click', () => {
+    if (!state.activeTicketId) return;
+    if (state.copilotState?.features?.summarize) runChatSummary(state.activeTicketId);
+    else runChatOccurrence(state.activeTicketId);
+  });
+
+  $('btnAiCompose')?.addEventListener('click', (e) => {
+    if (!state.activeTicketId) return;
+    runComposeAssist(state.activeTicketId, $('chatInput'), $('btnAiCompose'), Boolean(e.shiftKey));
+  });
+  $('btnAiCompose')?.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    if (!state.activeTicketId) return;
+    runComposeAssist(state.activeTicketId, $('chatInput'), $('btnAiCompose'), true);
+  });
+
+  $('btnCloseAiResult')?.addEventListener('click', () => $('aiResultModal')?.classList.add('hidden'));
+  $('aiResultModal')?.addEventListener('click', (e) => {
+    if (e.target === $('aiResultModal')) $('aiResultModal').classList.add('hidden');
+  });
+  $('btnAiResultCopy')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(state.aiResultCtx?.copyText || '');
+      toast('📋 Copiado para a área de transferência!');
+    } catch {}
+  });
+  $('btnAiResultExtra')?.addEventListener('click', () => {
+    if (state.aiResultCtx?.ticketId) runChatOccurrence(state.aiResultCtx.ticketId);
+  });
+  $('btnAiResultPin')?.addEventListener('click', () => {
+    const ctx = state.aiResultCtx;
+    if (!ctx?.ticketId) return;
+    $('aiResultModal')?.classList.add('hidden');
+    openPinModalManual();
+    state.pinDraft.selectedTicketIds.add(Number(ctx.ticketId));
+    setPinDraftPriority(ctx.urgency || 'warn');
+    if ($('pinNoteInput') && ctx.suggestedPinNote) $('pinNoteInput').value = ctx.suggestedPinNote;
+    syncPinTargetUI();
   });
 
   // --- GLOBAL CONTROLS ---

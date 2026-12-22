@@ -215,6 +215,10 @@
             <span>📌</span>
             <span>Plantão</span>
           </button>
+          <button id="btnTopCopilot" type="button" class="btn top-ai-btn" title="Copiloto Interno de IA (R$ 0/mês — Transcrição, Sugestão, Manual e Ocorrências)">
+            <span>✨</span>
+            <span>Copiloto</span>
+          </button>
           <button id="btnTopUpdate" type="button" class="btn top-update-btn hidden" title="Nova atualização disponível — clique para baixar e instalar">
             <span>🚀</span>
             <span id="btnTopUpdateText">Atualização disponível</span>
@@ -249,6 +253,7 @@
           <span id="pinBarCount" class="pin-count-badge">0</span>
         </button>
         <div id="pinBarPills" class="pin-pills-scroll"></div>
+        <button id="btnPinShiftSummary" type="button" class="pin-ai-btn hidden" title="Gerar boletim de passagem de plantão com o Copiloto IA">✨ Resumo</button>
         <button id="btnNewManualPin" type="button" class="pin-add-btn" title="Fixar um recado de plantão no topo para todos os operadores">+ Recado</button>
       </div>
 
@@ -328,6 +333,7 @@
                   </div>
                 </div>
                 <div class="row-gap">
+                  <button id="btnChatAiSummary" type="button" class="btn chat-ai-btn sm hidden" title="Resumir conversa ou gerar relatório formal de ocorrência (Copiloto IA)">✨ Resumir</button>
                   <button id="btnSyncMsgs" class="btn icon-btn sm-icon" title="Sincronizar mensagens desta conversa">
                     <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
                   </button>
@@ -369,6 +375,7 @@
 
               <div class="chat-composer">
                 <input id="chatFileInput" type="file" class="hidden" />
+                <button id="btnAiCompose" type="button" class="btn ai-compose-btn hidden" title="Copiloto IA: clique com o campo vazio para Sugerir Resposta, ou com texto digitado para Melhorar (Shift+Clique = Tom Diplomático)">✨</button>
                 <button id="btnEmoji" type="button" class="btn icon-btn" title="Emojis">
                   <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/></svg>
                 </button>
@@ -1099,6 +1106,146 @@
           <span class="mono" style="font-size:11px">Anexe <strong>CentralZap24h-Setup-X.Y.Z.exe</strong> e <strong>latest.json</strong> na Release.</span>
           <button id="btnUpdSaveCfg" type="button" class="btn primary sm">Salvar e Verificar</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: COPILOTO INTERNO DE IA (R$ 0/MÊS — GEMINI + GROQ + MANUAL DOS CONDOMÍNIOS) -->
+  <div id="copilotModal" class="modal modal-top hidden">
+    <div class="modal-card copilot-modal-card">
+      <div class="card-head" style="margin-bottom:10px">
+        <div class="row-gap">
+          <span style="font-size:19px" aria-hidden="true">✨</span>
+          <div>
+            <h2 style="margin:0">Copiloto Interno — CentralZap 24h</h2>
+            <div class="row-gap" style="margin-top:2px">
+              <span id="copilotStatusPill" class="subtle-badge">Não configurado</span>
+              <span class="mono">🛡️ Nunca envia mensagens sozinho</span>
+            </div>
+          </div>
+        </div>
+        <button id="btnCloseCopilotModal" type="button" class="btn ghost sm" title="Fechar">✕</button>
+      </div>
+
+      <div class="cop-tabs">
+        <button id="btnCopTabAssist" type="button" class="cop-tab active">✨ Assistente &amp; Plantão</button>
+        <button id="btnCopTabRules" type="button" class="cop-tab">🏢 Regras dos Condomínios</button>
+        <button id="btnCopTabConfig" type="button" class="cop-tab hidden">⚙️ Config IA (R$ 0)</button>
+      </div>
+
+      <!-- TAB 1: ASSISTENTE & BOLETIM DE TURNO -->
+      <div id="copPanelAssist" class="cop-panel">
+        <label for="copAskInput">Pergunte ao Copiloto (consulta o manual dos condomínios + conversa aberta)</label>
+        <div class="row-gap">
+          <input id="copAskInput" type="text" placeholder="Ex.: Res. Solar permite entrega após 22h? Qual procedimento para visitante sem RG?" style="margin:0;flex:1" />
+          <button id="btnCopAsk" type="button" class="btn primary sm">Perguntar</button>
+        </div>
+        <div id="copAskResult" class="cop-output-box hidden"></div>
+
+        <hr />
+        <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap">
+          <div>
+            <strong style="font-size:13px">Boletim de Passagem de Plantão</strong>
+            <div class="mono">Resume todos os Balões de Plantão abertos e conversas não lidas para o próximo turno.</div>
+          </div>
+          <button id="btnCopShiftBulletin" type="button" class="btn secondary sm">✨ Gerar Boletim do Turno</button>
+        </div>
+        <div id="copShiftResult" class="cop-output-box hidden"></div>
+        <div class="row-gap mt-8" style="justify-content:flex-end">
+          <button id="btnCopyShiftBulletin" type="button" class="btn secondary sm hidden">📋 Copiar Boletim</button>
+        </div>
+      </div>
+
+      <!-- TAB 2: MANUAL INTELIGENTE DOS CONDOMÍNIOS -->
+      <div id="copPanelRules" class="cop-panel hidden">
+        <div id="copRuleEditor" class="cop-rule-editor hidden">
+          <input id="copRuleId" type="hidden" value="" />
+          <div class="row-gap">
+            <div style="flex:1">
+              <label for="copRuleName">Condomínio / Manual</label>
+              <input id="copRuleName" type="text" placeholder="Ex.: Residencial Solar" maxlength="120" />
+            </div>
+            <div style="flex:1">
+              <label for="copRuleKeywords">Palavras-chave (opcional)</label>
+              <input id="copRuleKeywords" type="text" placeholder="Ex.: solar, bloco a, síndico marcos" maxlength="300" />
+            </div>
+          </div>
+          <label for="copRuleText">Regras, horários e contatos de referência</label>
+          <textarea id="copRuleText" rows="3" placeholder="Ex.: Entregas até 22h. Prestador precisa de RG/CPF. Mudança só seg-sáb 08h-17h. Síndico: Sr. Marcos." maxlength="4000"></textarea>
+          <div class="row-gap mt-8" style="justify-content:flex-end">
+            <button id="btnCopCancelRule" type="button" class="btn ghost sm hidden">Cancelar edição</button>
+            <button id="btnCopSaveRule" type="button" class="btn primary sm">Salvar Regra</button>
+          </div>
+          <hr />
+        </div>
+        <div id="copRulesList" class="cop-rules-list"></div>
+      </div>
+
+      <!-- TAB 3: CONFIGURAÇÃO IA GRATUITA (SUPERVISOR) -->
+      <div id="copPanelConfig" class="cop-panel hidden">
+        <div class="cop-free-banner">
+          💡 <strong>Custo R$ 0/mês sem cartão:</strong> gere uma chave gratuita no <strong>Google AI Studio</strong> (<em>aistudio.google.com/apikey</em>) e/ou na <strong>Groq</strong> (<em>console.groq.com/keys</em>). Se cadastrar as duas, o sistema faz <strong>rotação automática</strong> se um limite diário encher!
+        </div>
+
+        <label class="check-row" style="margin:8px 0">
+          <input id="copEnabled" type="checkbox" checked />
+          <span><strong>Ativar Copiloto Interno</strong> para toda a equipe</span>
+        </label>
+
+        <label for="copPrimaryProvider">Provedor Principal (Gratuito)</label>
+        <select id="copPrimaryProvider">
+          <option value="gemini">Google Gemini 2.5 Flash (Áudio + Texto + Resumo + Foto)</option>
+          <option value="groq">Groq Cloud (Whisper Large v3 Áudio + Llama 3.3 70B)</option>
+        </select>
+
+        <label for="copGeminiKey">Chave API Google Gemini (AI Studio — Grátis sem cartão)</label>
+        <div class="row-gap" style="margin-bottom:8px">
+          <input id="copGeminiKey" type="password" placeholder="Cole sua chave AIza... (opcional se usar Groq)" autocomplete="off" style="margin:0;flex:1" />
+          <button id="btnCopClearGemini" type="button" class="btn ghost sm hidden">Limpar</button>
+        </div>
+
+        <label for="copGroqKey">Chave API Groq Cloud (Grátis sem cartão — backup / ultra rápido)</label>
+        <div class="row-gap" style="margin-bottom:8px">
+          <input id="copGroqKey" type="password" placeholder="Cole sua chave gsk_... (opcional — ativa rotação automática)" autocomplete="off" style="margin:0;flex:1" />
+          <button id="btnCopClearGroq" type="button" class="btn ghost sm hidden">Limpar</button>
+        </div>
+
+        <div class="perm-section-head">Funções Habilitadas (Sob Demanda)</div>
+        <div class="cop-feat-grid">
+          <label class="check-row"><input id="copFeatTranscribe" type="checkbox" checked /> <span>Transcrever e resumir áudios</span></label>
+          <label class="check-row"><input id="copFeatSuggest" type="checkbox" checked /> <span>Sugerir resposta (sem enviar)</span></label>
+          <label class="check-row"><input id="copFeatImprove" type="checkbox" checked /> <span>Melhorar texto digitado</span></label>
+          <label class="check-row"><input id="copFeatSummarize" type="checkbox" checked /> <span>Resumir conversa</span></label>
+          <label class="check-row"><input id="copFeatOccurrence" type="checkbox" checked /> <span>Gerar ocorrência formal</span></label>
+          <label class="check-row"><input id="copFeatShift" type="checkbox" checked /> <span>Boletim de troca de turno</span></label>
+          <label class="check-row"><input id="copFeatAsk" type="checkbox" checked /> <span>Consultar regras de condomínio</span></label>
+          <label class="check-row"><input id="copFeatReadPhoto" type="checkbox" /> <span>Ler fotos (placa/encomenda — opcional)</span></label>
+        </div>
+
+        <div id="copConfigMsg" class="account-feedback hidden"></div>
+        <div class="row-gap mt-12" style="justify-content:flex-end">
+          <button id="btnCopTest" type="button" class="btn secondary sm">🔌 Testar Conexão</button>
+          <button id="btnCopSaveCfg" type="button" class="btn primary sm">Salvar Configuração</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: RESULTADO DO COPILOTO (RESUMO / OCORRÊNCIA FORMAL) -->
+  <div id="aiResultModal" class="modal modal-top hidden">
+    <div class="modal-card copilot-result-card">
+      <div class="card-head" style="margin-bottom:10px">
+        <div class="row-gap">
+          <span style="font-size:18px" aria-hidden="true">✨</span>
+          <h2 id="aiResultTitle" style="margin:0">Resumo da Conversa</h2>
+        </div>
+        <button id="btnCloseAiResult" type="button" class="btn ghost sm" title="Fechar">✕</button>
+      </div>
+      <div id="aiResultBody" class="cop-result-body"></div>
+      <div class="row-gap mt-12" style="justify-content:flex-end;flex-wrap:wrap">
+        <button id="btnAiResultExtra" type="button" class="btn secondary sm hidden">📋 Gerar Ocorrência Formal</button>
+        <button id="btnAiResultPin" type="button" class="btn pin-action-btn sm hidden">📌 Salvar no Plantão</button>
+        <button id="btnAiResultCopy" type="button" class="btn primary sm">📋 Copiar Texto</button>
       </div>
     </div>
   </div>

@@ -6,9 +6,9 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 
 const PKG_PATH = path.join(__dirname, '..', 'package.json');
-let PKG = { version: '1.1.0', centralzap: {} };
+let PKG = { version: '1.2.0', centralzap: {} };
 try {
-  PKG = JSON.parse(fs.readFileSync(PKG_PATH, 'utf8'));
+  PKG = JSON.parse(fs.readFileSync(PKG_PATH, 'utf8').replace(/^\uFEFF/, ''));
 } catch {}
 
 const CURRENT_VERSION = String(PKG.version || '1.1.0').trim();
@@ -122,7 +122,7 @@ async function fetchJson(rawUrl, headers = {}, maxBytes = 2 * 1024 * 1024) {
       chunks.push(c);
     });
     res.on('end', () => {
-      const text = Buffer.concat(chunks).toString('utf8');
+      const text = Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, '');
       if (res.statusCode < 200 || res.statusCode >= 300) {
         let errMsg = `HTTP ${res.statusCode}`;
         try {
