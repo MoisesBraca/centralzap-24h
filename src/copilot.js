@@ -201,7 +201,8 @@ class CopilotService {
     this.db = db;
     this.configFile = path.join(dataDir, 'copilot-config.json');
     this.config = this.loadConfig();
-    this.groqModelCache = { textModels: [], whisperModels: [], fetchedAt: 0 };
+    this.geminiModelCache = { models: [], fetchedAt: 0 };
+    this.groqModelCache = { textModels: [], visionModels: [], whisperModels: [], fetchedAt: 0 };
     this.lastUsedModel = '';
   }
 
@@ -212,12 +213,15 @@ class CopilotService {
         saved = JSON.parse(fs.readFileSync(this.configFile, 'utf8')) || {};
       }
     } catch {}
+    const rawGemModel = String(saved.geminiModel || 'auto').trim();
+    const geminiModel =
+      !rawGemModel || /^gemini-(?:1\.|2\.0|2\.5)/i.test(rawGemModel) ? 'auto' : rawGemModel;
     return {
       enabled: saved.enabled !== undefined ? Boolean(saved.enabled) : true,
       primaryProvider: saved.primaryProvider === 'groq' ? 'groq' : 'gemini',
       geminiApiKey: String(saved.geminiApiKey || process.env.WPP_GEMINI_API_KEY || '').trim(),
       groqApiKey: String(saved.groqApiKey || process.env.WPP_GROQ_API_KEY || '').trim(),
-      geminiModel: String(saved.geminiModel || 'gemini-2.5-flash').trim() || 'gemini-2.5-flash',
+      geminiModel,
       groqModel: String(saved.groqModel || 'auto').trim() || 'auto',
       features: { ...DEFAULT_FEATURES, ...(saved.features || {}) },
     };
@@ -252,7 +256,8 @@ class CopilotService {
     }
 
     this.config = next;
-    this.groqModelCache = { textModels: [], whisperModels: [], fetchedAt: 0 };
+    this.geminiModelCache = { models: [], fetchedAt: 0 };
+    this.groqModelCache = { textModels: [], visionModels: [], whisperModels: [], fetchedAt: 0 };
     if (!fs.existsSync(this.dataDir)) fs.mkdirSync(this.dataDir, { recursive: true });
     fs.writeFileSync(this.configFile, JSON.stringify(this.config, null, 2), { mode: 0o600 });
     return this.getPublicState();
@@ -312,11 +317,89 @@ class CopilotService {
     return 'https://api.groq.com';
   }
 
+  async resolveGeminiModels(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && this.geminiModelCache.models.length && now - this.geminiModelCache.fetchedAt < 6 * 60 * 60 * 1000) {
+      return this.geminiModelCache.models;
+    }
+
+    const preferred = [
+      'gemini-3.5-flash-lite',
+      'gemini-flash-lite-latest',
+      'gemini-3.1-flash-lite',
+      'gemini-3.1-flash-lite-preview',
+      'gemini-3.8-flash',
+      'gemini-3.7-flash',
+      'gemini-3.6-flash',
+      'gemini-3.5-flash',
+      'gemini-flash-latest',
+      'gemini-3-flash-preview',
+    ];
+
+    const custom =
+      this.config.geminiModel && this.config.geminiModel !== 'auto' ? this.config.geminiModel : '';
+
+    try {
+      const data = await httpGetJson(`${this.getGeminiBase()}/v1beta/models`, {
+        headers: { 'x-goog-api-key': this.config.geminiApiKey },
+        timeoutMs: 15000,
+      });
+      const allSupported = (Array.isArray(data?.models) ? data.models : [])
+        .filter((m) => m && m.name && Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+        .map((m) => String(m.name).replace(/^models\//, ''));
+
+      const isExcluded = (id) =>
+        /embed|imagen|veo|lyria|tts|transcribe|-image|nano-banana|robotics|computer-use|aqa|antigravity|gemma|omni/i.test(id);
+      const isLegacy = (id) => /^gemini-(?:1\.|2\.0|2\.5)/i.test(id);
+
+      const liveModern = allSupported.filter((id) => /^gemini-/i.test(id) && !isExcluded(id) && !isLegacy(id));
+
+      const versionScore = (id) => {
+        const m = id.match(/gemini-(\d+)(?:\.(\d+))?/i);
+        if (!m) return 0;
+        return Number(m[1]) * 100 + Number(m[2] || 0);
+      };
+
+      const ranked = [];
+      if (custom && allSupported.includes(custom) && !isExcluded(custom)) ranked.push(custom);
+      for (const p of preferred) {
+        if (liveModern.includes(p) && !ranked.includes(p)) ranked.push(p);
+      }
+      // Automatically adopt future flash-lite models (newest stable first)
+      const extraLite = liveModern
+        .filter((id) => /flash-lite/i.test(id) && !ranked.includes(id))
+        .sort((a, b) => versionScore(b) - versionScore(a) || Number(/preview/i.test(a)) - Number(/preview/i.test(b)));
+      for (const id of extraLite) ranked.push(id);
+
+      // Then future standard flash models (newest stable first)
+      const extraFlash = liveModern
+        .filter((id) => /flash/i.test(id) && !/flash-lite/i.test(id) && !ranked.includes(id))
+        .sort((a, b) => versionScore(b) - versionScore(a) || Number(/preview/i.test(a)) - Number(/preview/i.test(b)));
+      for (const id of extraFlash) ranked.push(id);
+
+      // Fallback to any remaining non-excluded Gemini model if needed
+      for (const id of liveModern) {
+        if (!ranked.includes(id)) ranked.push(id);
+      }
+
+      this.geminiModelCache = {
+        models: ranked.length ? ranked : preferred,
+        fetchedAt: now,
+      };
+    } catch {
+      const fallback = custom ? [custom, ...preferred.filter((x) => x !== custom)] : [...preferred];
+      if (!fallback.includes('gemini-2.5-flash')) fallback.push('gemini-2.5-flash');
+      this.geminiModelCache = {
+        models: fallback,
+        fetchedAt: now,
+      };
+    }
+    return this.geminiModelCache.models;
+  }
+
   async callGemini({ systemPrompt, userPrompt, inlineData = null, temperature = 0.25, jsonMode = false }) {
     const base = this.getGeminiBase();
-    const candidates = Array.from(
-      new Set([this.config.geminiModel || 'gemini-2.5-flash', 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'])
-    );
+    const candidates = (await this.resolveGeminiModels(false)).slice(0, 6);
     const parts = [];
     if (inlineData) {
       parts.push({ inline_data: { mime_type: inlineData.mimeType, data: inlineData.base64 } });
@@ -326,39 +409,74 @@ class CopilotService {
     let lastErr = null;
     for (const mdl of candidates) {
       const url = `${base}/v1beta/models/${encodeURIComponent(mdl)}:generateContent`;
-      const body = {
-        system_instruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: 'user', parts }],
-        generationConfig: {
-          temperature,
-          maxOutputTokens: 1200,
-          ...(jsonMode ? { responseMimeType: 'application/json' } : {}),
-        },
-      };
-      try {
+      const makeRequest = async (useJsonMime) => {
+        const body = {
+          system_instruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts }],
+          generationConfig: {
+            temperature,
+            maxOutputTokens: 1600,
+            ...(useJsonMime ? { responseMimeType: 'application/json' } : {}),
+          },
+        };
         const data = await httpPostRaw(url, {
           headers: {
             'Content-Type': 'application/json',
             'x-goog-api-key': this.config.geminiApiKey,
           },
           bodyBuffer: Buffer.from(JSON.stringify(body), 'utf8'),
+          timeoutMs: 25000,
         });
-        const text =
-          data?.candidates?.[0]?.content?.parts
-            ?.map((p) => p.text || '')
-            .join('\n')
-            .trim() || '';
+        const partsOut = data?.candidates?.[0]?.content?.parts || [];
+        const nonThought = partsOut
+          .filter((p) => !p.thought && p.text)
+          .map((p) => p.text)
+          .join('\n')
+          .trim();
+        const text = stripThinkTags(
+          nonThought ||
+            partsOut
+              .map((p) => p.text || '')
+              .join('\n')
+              .trim()
+        );
         if (!text) throw new Error('Gemini retornou resposta vazia.');
         this.lastUsedModel = mdl;
         return text;
+      };
+
+      try {
+        return await makeRequest(jsonMode);
       } catch (err) {
         lastErr = err;
         const msg = String(err?.message || '');
-        if (err?.statusCode === 404 || /not found|does not exist|deprecated/i.test(msg)) continue;
+        const sc = err?.statusCode || 0;
+        if (jsonMode && sc === 400 && /json|responseMimeType|mime/i.test(msg)) {
+          try {
+            return await makeRequest(false);
+          } catch (err2) {
+            lastErr = err2;
+          }
+        }
+        // Retry next live Gemini model on deprecation (404), high-demand (503/500), per-model quota (429), timeout, or empty output
+        if (
+          sc === 404 ||
+          sc === 429 ||
+          sc === 500 ||
+          sc === 502 ||
+          sc === 503 ||
+          sc === 504 ||
+          /not found|does not exist|deprecated|no longer available|high demand|overloaded|unavailable|quota|resource_exhausted|tempo esgotado|resposta vazia/i.test(
+            msg
+          )
+        ) {
+          continue;
+        }
         throw err;
       }
     }
-    throw lastErr || new Error('Nenhum modelo Gemini disponível.');
+    this.geminiModelCache.fetchedAt = 0;
+    throw lastErr || new Error('Nenhum modelo Gemini disponível no momento.');
   }
 
   async resolveGroqModels(forceRefresh = false) {
@@ -374,7 +492,13 @@ class CopilotService {
       'llama-3.1-8b-instant',
       'meta-llama/llama-4-scout-17b-16e-instruct',
       'meta-llama/llama-4-maverick-17b-128e-instruct',
+      'qwen/qwen3.8-27b',
       'qwen/qwen3-32b',
+    ];
+    const preferredVision = [
+      'meta-llama/llama-4-scout-17b-16e-instruct',
+      'meta-llama/llama-4-maverick-17b-128e-instruct',
+      'qwen/qwen3.8-27b',
     ];
     const preferredWhisper = ['whisper-large-v3-turbo', 'whisper-large-v3'];
 
@@ -402,6 +526,16 @@ class CopilotService {
         if (!rankedText.includes(id)) rankedText.push(id);
       }
 
+      const rankedVision = [];
+      for (const p of preferredVision) {
+        if (liveText.includes(p)) rankedVision.push(p);
+      }
+      for (const id of liveText) {
+        if (!rankedVision.includes(id) && /vision|vl\b|llama-4|qwen3\.8|qwen2\.5-vl|qwen3-vl/i.test(id)) {
+          rankedVision.push(id);
+        }
+      }
+
       const liveWhisper = activeIds.filter((id) => /whisper/i.test(id));
       const rankedWhisper = [];
       for (const p of preferredWhisper) {
@@ -413,6 +547,7 @@ class CopilotService {
 
       this.groqModelCache = {
         textModels: rankedText.length ? rankedText : preferredText,
+        visionModels: rankedVision,
         whisperModels: rankedWhisper.length ? rankedWhisper : preferredWhisper,
         fetchedAt: now,
       };
@@ -424,11 +559,82 @@ class CopilotService {
           : preferredText;
       this.groqModelCache = {
         textModels: fallback,
+        visionModels: preferredVision,
         whisperModels: preferredWhisper,
         fetchedAt: now,
       };
     }
     return this.groqModelCache;
+  }
+
+  async callGroqVision({ systemPrompt, userPrompt, inlineData, temperature = 0.1, jsonMode = false }) {
+    const base = this.getGroqBase();
+    const url = `${base}/openai/v1/chat/completions`;
+    const cache = await this.resolveGroqModels(false);
+    const candidates = (cache.visionModels || []).slice(0, 4);
+    if (!candidates.length) {
+      throw new Error('Nenhum modelo de leitura de imagem disponível nesta conta Groq.');
+    }
+    const dataUrl = `data:${inlineData.mimeType};base64,${inlineData.base64}`;
+    let lastErr = null;
+
+    for (const mdl of candidates) {
+      const makeRequest = async (useJsonFormat) => {
+        const body = {
+          model: mdl,
+          temperature,
+          max_tokens: 1400,
+          ...(useJsonFormat ? { response_format: { type: 'json_object' } } : {}),
+          messages: [
+            { role: 'system', content: systemPrompt },
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: userPrompt },
+                { type: 'image_url', image_url: { url: dataUrl } },
+              ],
+            },
+          ],
+        };
+        const data = await httpPostRaw(url, {
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${this.config.groqApiKey}`,
+          },
+          bodyBuffer: Buffer.from(JSON.stringify(body), 'utf8'),
+          timeoutMs: 30000,
+        });
+        const text = stripThinkTags(data?.choices?.[0]?.message?.content || '');
+        if (!text) throw new Error('Groq Vision retornou resposta vazia.');
+        this.lastUsedModel = mdl;
+        return text;
+      };
+
+      try {
+        return await makeRequest(jsonMode);
+      } catch (err) {
+        lastErr = err;
+        const msg = String(err?.message || '');
+        const sc = err?.statusCode || 0;
+        if (jsonMode && sc === 400 && /json|response_format/i.test(msg)) {
+          try {
+            return await makeRequest(false);
+          } catch (err2) {
+            lastErr = err2;
+          }
+        }
+        if (
+          sc === 404 ||
+          sc === 429 ||
+          sc === 503 ||
+          /does not exist|not found|decommissioned|must be a string|does not support image/i.test(msg)
+        ) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr || new Error('Nenhum modelo de visão ativo encontrado na Groq.');
   }
 
   async callGroqText({ systemPrompt, userPrompt, temperature = 0.25, jsonMode = false }) {
@@ -539,12 +745,27 @@ class CopilotService {
     const status = err?.statusCode || 0;
     const msg = String(err?.message || 'Erro ao consultar IA.');
     if (status === 429 || /quota|rate limit|resource_exhausted/i.test(msg)) {
-      return 'Limite gratuito temporário atingido (custo R$ 0). Aguarde 1 minuto ou adicione o segundo provedor gratuito (Gemini + Groq) para rotação automática.';
+      return 'Limite gratuito temporário atingido (custo R$ 0). Aguarde 1 minuto ou configure Gemini e Groq juntos para rotação automática.';
     }
     if (status === 401 || status === 403 || /api key|invalid.*key|unauthorized/i.test(msg)) {
       return 'Chave de API inválida ou sem permissão. Confira em ✨ Copiloto → Config IA.';
     }
-    return msg.slice(0, 220);
+    if (status === 503 || /high demand|overloaded|unavailable/i.test(msg)) {
+      return 'Serviço de IA gratuito temporariamente sobrecarregado. Tente novamente em alguns segundos.';
+    }
+    if (status === 404 || /no longer available|not found|decommissioned|does not exist/i.test(msg)) {
+      return 'Modelo de IA desatualizado nesta conta. Clique em Testar Conexão em Config IA para atualizar.';
+    }
+    if (/image must have|unable to process input image|invalid image|unsupported image/i.test(msg)) {
+      return 'Não foi possível ler este formato de imagem. Tente novamente com uma foto nítida em JPG ou PNG.';
+    }
+    // Strip URLs and slashes so server safeErrorMessage never hides the message
+    const cleaned = msg
+      .replace(/https?:\/\/\S+/gi, '')
+      .replace(/[\\/]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return (cleaned || 'Falha temporária ao consultar a IA.').slice(0, 175);
   }
 
   async runTextWithFallback({ systemPrompt, userPrompt, temperature = 0.25, jsonMode = false }) {
@@ -680,9 +901,6 @@ Retorne EXATAMENTE este JSON:
 
   async readPhoto({ waId, mediaUrl, mediaMime, contactName = 'Contato' }) {
     this.ensureFeatureReady('readPhoto');
-    if (!this.config.geminiApiKey) {
-      throw new Error('A leitura de fotos usa a chave gratuita do Google Gemini AI Studio. Cadastre-a em ✨ Copiloto → Config IA.');
-    }
     const cacheKey = `photo:${waId}`;
     const cached = this.db.getAiCache(cacheKey);
     if (cached?.result?.summary) {
@@ -692,36 +910,41 @@ Retorne EXATAMENTE este JSON:
     const fullPath = this.resolveSafeMediaPath(mediaUrl);
     const fileBuffer = fs.readFileSync(fullPath);
     const mimeType = normalizeMime(mediaMime, fullPath);
-
-    try {
-      const raw = await this.callGemini({
-        systemPrompt: 'Você é um leitor auxiliar de portaria remota e retorna apenas JSON válido em português.',
-        userPrompt: `Analise esta imagem enviada por "${contactName}" para a portaria remota (pode ser placa de veículo, etiqueta de encomenda, ordem de serviço ou aviso).
+    const inlineData = { mimeType, base64: fileBuffer.toString('base64') };
+    const systemPrompt = 'Você é um leitor auxiliar de portaria remota e retorna apenas JSON válido em português.';
+    const userPrompt = `Analise esta imagem enviada por "${contactName}" para a portaria remota (pode ser placa de veículo, etiqueta de encomenda, ordem de serviço, documento ou aviso).
 Retorne EXATAMENTE este JSON:
 {
   "summary": "Descrição objetiva em 1 frase do que está na imagem",
-  "extracted": [{ "label": "Placa / Empresa / Destinatário / Bloco / Data", "value": "texto legível" }]
+  "extracted": [{ "label": "Placa / Empresa / Destinatário / Bloco / Telefone / Data", "value": "texto legível" }]
 }
-Extraia apenas o que estiver claramente legível.`,
-        inlineData: { mimeType, base64: fileBuffer.toString('base64') },
-        temperature: 0.1,
-        jsonMode: true,
-      });
-      const parsed = extractJsonLoose(raw);
-      const resultObj = {
-        summary: String(parsed?.summary || raw || '').trim(),
-        extracted: Array.isArray(parsed?.extracted)
-          ? parsed.extracted
-              .filter((x) => x && x.label && x.value)
-              .slice(0, 10)
-              .map((x) => ({ label: String(x.label).slice(0, 40), value: String(x.value).slice(0, 120) }))
-          : [],
-      };
-      this.db.setAiCache(cacheKey, 'photo', resultObj, 'gemini');
-      return { ...resultObj, provider: 'gemini', cached: false };
-    } catch (err) {
-      throw new Error(this.friendlyAiError(err));
+Extraia apenas o que estiver claramente legível.`;
+
+    const order = this.getProviderOrder();
+    let lastErr = null;
+    for (const provider of order) {
+      try {
+        const raw =
+          provider === 'gemini'
+            ? await this.callGemini({ systemPrompt, userPrompt, inlineData, temperature: 0.1, jsonMode: true })
+            : await this.callGroqVision({ systemPrompt, userPrompt, inlineData, temperature: 0.1, jsonMode: true });
+        const parsed = extractJsonLoose(raw);
+        const resultObj = {
+          summary: String(parsed?.summary || raw || '').trim(),
+          extracted: Array.isArray(parsed?.extracted)
+            ? parsed.extracted
+                .filter((x) => x && x.label && x.value)
+                .slice(0, 10)
+                .map((x) => ({ label: String(x.label).slice(0, 40), value: String(x.value).slice(0, 120) }))
+            : [],
+        };
+        this.db.setAiCache(cacheKey, 'photo', resultObj, provider);
+        return { ...resultObj, provider, cached: false };
+      } catch (err) {
+        lastErr = err;
+      }
     }
+    throw new Error(this.friendlyAiError(lastErr));
   }
 
   async suggestReply({ contactName, messages, condoRules = [], tone = 'normal' }) {

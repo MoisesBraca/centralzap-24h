@@ -1839,7 +1839,7 @@
       Boolean(m.media_url) &&
       (String(m.media_mime || '').startsWith('image/') || m.type === 'image');
     const showTranscribeBtn = Boolean(isAudioMsg && cop?.ready && cop?.features?.transcribe);
-    const showPhotoBtn = Boolean(isPhotoMsg && cop?.ready && cop?.features?.readPhoto && cop?.hasGeminiKey);
+    const showPhotoBtn = Boolean(isPhotoMsg && cop?.ready && cop?.features?.readPhoto);
     const cachedAi = m.wa_id ? state.aiInlineCache[m.wa_id] : null;
     const aiInlineHtml =
       showTranscribeBtn || showPhotoBtn || cachedAi
