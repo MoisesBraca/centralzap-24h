@@ -3,6 +3,7 @@ const path = require('path');
 const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
+const { encryptSecret, decryptSecret, isEncryptedSecret } = require('./secretBox');
 
 const ALLOWED_AI_HOSTS = new Set([
   'generativelanguage.googleapis.com',
@@ -262,19 +263,25 @@ class CopilotService {
 
   loadConfig() {
     let saved = {};
+    let needsEncryptMigration = false;
     try {
       if (fs.existsSync(this.configFile)) {
         saved = JSON.parse(fs.readFileSync(this.configFile, 'utf8')) || {};
       }
     } catch {}
+    const rawGemKey = String(saved.geminiApiKey || '').trim();
+    const rawGroqKey = String(saved.groqApiKey || '').trim();
+    if ((rawGemKey && !isEncryptedSecret(rawGemKey)) || (rawGroqKey && !isEncryptedSecret(rawGroqKey))) {
+      needsEncryptMigration = true;
+    }
     const rawGemModel = String(saved.geminiModel || 'auto').trim();
     const geminiModel =
       !rawGemModel || /^gemini-(?:1\.|2\.0|2\.5)/i.test(rawGemModel) ? 'auto' : rawGemModel;
-    return {
+    const loaded = {
       enabled: saved.enabled !== undefined ? Boolean(saved.enabled) : true,
       primaryProvider: saved.primaryProvider === 'groq' ? 'groq' : 'gemini',
-      geminiApiKey: String(saved.geminiApiKey || process.env.WPP_GEMINI_API_KEY || '').trim(),
-      groqApiKey: String(saved.groqApiKey || process.env.WPP_GROQ_API_KEY || '').trim(),
+      geminiApiKey: String(decryptSecret(rawGemKey) || process.env.WPP_GEMINI_API_KEY || '').trim(),
+      groqApiKey: String(decryptSecret(rawGroqKey) || process.env.WPP_GROQ_API_KEY || '').trim(),
       geminiModel,
       groqModel: String(saved.groqModel || 'auto').trim() || 'auto',
       radarUrgentMin: Math.min(60, Math.max(1, Number(saved.radarUrgentMin) || 2)),
@@ -282,6 +289,18 @@ class CopilotService {
       radarDebounceSec: Math.min(20, Math.max(3, Number(saved.radarDebounceSec) || 8)),
       features: { ...DEFAULT_FEATURES, ...(saved.features || {}) },
     };
+    if (needsEncryptMigration) {
+      try {
+        const persisted = {
+          ...loaded,
+          geminiApiKey: rawGemKey ? encryptSecret(decryptSecret(rawGemKey)) : '',
+          groqApiKey: rawGroqKey ? encryptSecret(decryptSecret(rawGroqKey)) : '',
+        };
+        if (!fs.existsSync(this.dataDir)) fs.mkdirSync(this.dataDir, { recursive: true });
+        fs.writeFileSync(this.configFile, JSON.stringify(persisted, null, 2), { mode: 0o600 });
+      } catch {}
+    }
+    return loaded;
   }
 
   saveConfig(patch = {}) {
@@ -325,7 +344,12 @@ class CopilotService {
     this.geminiModelCache = { models: [], fetchedAt: 0 };
     this.groqModelCache = { textModels: [], visionModels: [], whisperModels: [], fetchedAt: 0 };
     if (!fs.existsSync(this.dataDir)) fs.mkdirSync(this.dataDir, { recursive: true });
-    fs.writeFileSync(this.configFile, JSON.stringify(this.config, null, 2), { mode: 0o600 });
+    const persisted = {
+      ...this.config,
+      geminiApiKey: encryptSecret(this.config.geminiApiKey),
+      groqApiKey: encryptSecret(this.config.groqApiKey),
+    };
+    fs.writeFileSync(this.configFile, JSON.stringify(persisted, null, 2), { mode: 0o600 });
     return this.getPublicState();
   }
 

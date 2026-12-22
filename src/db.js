@@ -274,6 +274,7 @@ function addColumnIfMissing(table, column, ddl) {
   }
 }
 addColumnIfMissing('users', 'permissions_json', "TEXT NOT NULL DEFAULT '{}'");
+addColumnIfMissing('users', 'token_version', 'INTEGER NOT NULL DEFAULT 1');
 addColumnIfMissing('session_configs', 'ignore_groups', 'INTEGER NOT NULL DEFAULT 1');
 addColumnIfMissing('session_configs', 'auto_start', 'INTEGER NOT NULL DEFAULT 0');
 addColumnIfMissing('session_configs', 'max_auto_per_hour', 'INTEGER NOT NULL DEFAULT 40');
@@ -505,6 +506,7 @@ function formatUserRow(row, { includePasswordHash = false } = {}) {
     condo_id: row.condo_id ?? null,
     condo_name: row.condo_name ?? null,
     active: Boolean(row.active),
+    token_version: Number(row.token_version || 1),
     permissions: resolvePermissions(row.role, row.permissions_json),
     created_at: row.created_at,
   };
@@ -533,7 +535,7 @@ function getUserByEmail(email) {
 function getUserById(id) {
   const row = db
     .prepare(
-      `SELECT u.id, u.name, u.email, u.role, u.condo_id, u.active, u.permissions_json, u.created_at, c.name AS condo_name
+      `SELECT u.id, u.name, u.email, u.role, u.condo_id, u.active, u.token_version, u.permissions_json, u.created_at, c.name AS condo_name
        FROM users u LEFT JOIN condos c ON c.id = u.condo_id WHERE u.id = ?`
     )
     .get(id);
@@ -548,7 +550,7 @@ function getUserByIdWithHash(id) {
 function listUsers() {
   const rows = db
     .prepare(
-      `SELECT u.id, u.name, u.email, u.role, u.condo_id, u.active, u.permissions_json, u.created_at, c.name AS condo_name
+      `SELECT u.id, u.name, u.email, u.role, u.condo_id, u.active, u.token_version, u.permissions_json, u.created_at, c.name AS condo_name
        FROM users u LEFT JOIN condos c ON c.id = u.condo_id ORDER BY u.id ASC`
     )
     .all();
@@ -585,6 +587,7 @@ function updateUser(id, patch = {}) {
 
   const sets = [];
   const params = [];
+  let shouldBumpTokenVersion = false;
 
   if (patch.name !== undefined) {
     const cleanName = String(patch.name || '').trim().slice(0, 80);
@@ -606,10 +609,30 @@ function updateUser(id, patch = {}) {
   if (patch.role !== undefined) {
     sets.push('role = ?');
     params.push(nextRole);
+    if (nextRole !== cur.role) shouldBumpTokenVersion = true;
   }
   if (patch.active !== undefined) {
     sets.push('active = ?');
     params.push(nextActive);
+    if (nextActive === 0 && cur.active === 1) shouldBumpTokenVersion = true;
+  }
+  if (patch.condo_id !== undefined) {
+    let nextCondoId = null;
+    if (patch.condo_id !== null && patch.condo_id !== '') {
+      const parsed = Number(patch.condo_id);
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        throw new Error('Condomínio inválido.');
+      }
+      const condoExists = db.prepare('SELECT id FROM condos WHERE id = ?').get(parsed);
+      if (!condoExists) throw new Error('Condomínio selecionado não encontrado.');
+      nextCondoId = parsed;
+    }
+    if (nextRole === 'admin') nextCondoId = null;
+    sets.push('condo_id = ?');
+    params.push(nextCondoId);
+    if ((cur.condo_id ?? null) !== nextCondoId) shouldBumpTokenVersion = true;
+  } else if (nextRole === 'admin' && cur.condo_id !== null) {
+    sets.push('condo_id = NULL');
   }
   if (patch.permissions !== undefined) {
     const merged = normalizePermissionsInput({
@@ -624,6 +647,10 @@ function updateUser(id, patch = {}) {
     if (pwd.length < 8) throw new Error('A nova senha deve ter pelo menos 8 caracteres.');
     sets.push('password_hash = ?');
     params.push(hashPassword(pwd));
+    shouldBumpTokenVersion = true;
+  }
+  if (shouldBumpTokenVersion) {
+    sets.push('token_version = COALESCE(token_version, 1) + 1');
   }
 
   if (sets.length) {
@@ -633,8 +660,16 @@ function updateUser(id, patch = {}) {
   return getUserById(id);
 }
 
+function bumpUserTokenVersion(id) {
+  db.prepare('UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = ?').run(id);
+  return getUserById(id);
+}
+
 function updateUserPassword(id, newPassword) {
-  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(newPassword), id);
+  db.prepare('UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?').run(
+    hashPassword(newPassword),
+    id
+  );
   return getUserById(id);
 }
 
@@ -773,7 +808,7 @@ function upsertContactsBatch(sessionName, items = []) {
   return count;
 }
 
-function listContacts({ sessionName = 'all', search = '', limit = 1500 } = {}) {
+function listContacts({ sessionName = 'all', search = '', limit = 1500, scopeCondoId = null } = {}) {
   const where = [
     "c.chat_id NOT LIKE '%@newsletter'",
     "c.chat_id NOT LIKE '%@broadcast'",
@@ -781,6 +816,10 @@ function listContacts({ sessionName = 'all', search = '', limit = 1500 } = {}) {
     "c.chat_id NOT LIKE '%@g.us'",
   ];
   const params = [];
+  if (scopeCondoId && Number(scopeCondoId) > 0) {
+    where.push('sc.condo_id = ?');
+    params.push(Number(scopeCondoId));
+  }
   if (sessionName && sessionName !== 'all') {
     where.push('c.session_name = ?');
     params.push(sessionName);
@@ -1125,7 +1164,7 @@ function upsertTicketFromChat({
   return { ticket: getTicketById(existing.id), isNew: false };
 }
 
-function listTickets({ status, sessionName, condoId, priority, search } = {}) {
+function listTickets({ status, sessionName, condoId, scopeCondoId = null, priority, search } = {}) {
   // Only real chats (never channels/broadcasts/bots); groups hidden unless ignore_groups=0.
   const where = [
     "t.chat_id NOT LIKE '%@newsletter'",
@@ -1135,6 +1174,10 @@ function listTickets({ status, sessionName, condoId, priority, search } = {}) {
   ];
   const params = [];
 
+  if (scopeCondoId && Number(scopeCondoId) > 0) {
+    where.push('(t.condo_id = ? OR sc.condo_id = ?)');
+    params.push(Number(scopeCondoId), Number(scopeCondoId));
+  }
   if (status && status !== 'all') {
     where.push('t.status = ?');
     params.push(status);
@@ -1616,19 +1659,26 @@ function getTicketRadar(ticketId) {
   return parseRadarRow(row);
 }
 
-function listTicketRadars(limit = 300) {
+function listTicketRadars(limit = 300, { scopeCondoId = null } = {}) {
   const cutoff = Date.now() - 48 * 60 * 60 * 1000;
+  const where = ["(r.needs_reply = 1 OR r.status = 'analyzing' OR r.updated_at >= ?)"];
+  const params = [cutoff];
+  if (scopeCondoId && Number(scopeCondoId) > 0) {
+    where.push('(t.condo_id = ? OR sc.condo_id = ?)');
+    params.push(Number(scopeCondoId), Number(scopeCondoId));
+  }
   const rows = db
     .prepare(
       `SELECT r.* FROM ticket_radar r
        INNER JOIN tickets t ON t.id = r.ticket_id
-       WHERE r.needs_reply = 1 OR r.status = 'analyzing' OR r.updated_at >= ?
+       LEFT JOIN session_configs sc ON sc.session_name = t.session_name
+       WHERE ${where.join(' AND ')}
        ORDER BY r.needs_reply DESC,
          CASE r.urgency WHEN 'urgent' THEN 0 WHEN 'warn' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC,
          r.waiting_since ASC
        LIMIT ?`
     )
-    .all(cutoff, Math.min(500, Math.max(10, Number(limit) || 300)));
+    .all(...params, Math.min(500, Math.max(10, Number(limit) || 300)));
   return rows.map(parseRadarRow).filter(Boolean);
 }
 
@@ -1841,37 +1891,34 @@ function getPinnedNoteById(id) {
   return formatPinnedNote(db.prepare('SELECT * FROM pinned_notes WHERE id = ?').get(Number(id)) || null);
 }
 
-function listPinnedNotes({ status = 'open', limit = 100 } = {}) {
+function listPinnedNotes({ status = 'open', limit = 100, scopeCondoId = null } = {}) {
   const safeLimit = Math.min(200, Math.max(1, Number(limit || 100)));
+  const where = [];
+  const params = [];
   if (status === 'resolved') {
-    return db
-      .prepare("SELECT * FROM pinned_notes WHERE status = 'resolved' ORDER BY resolved_at DESC, id DESC LIMIT ?")
-      .all(safeLimit)
-      .map(formatPinnedNote);
+    where.push("p.status = 'resolved'");
+  } else if (status !== 'all') {
+    where.push("p.status = 'open'");
   }
-  if (status === 'all') {
-    return db
-      .prepare(
-        `SELECT * FROM pinned_notes
-         ORDER BY
-           CASE status WHEN 'open' THEN 0 ELSE 1 END ASC,
-           CASE priority WHEN 'urgent' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END ASC,
-           created_at DESC, id DESC
-         LIMIT ?`
-      )
-      .all(safeLimit)
-      .map(formatPinnedNote);
+  if (scopeCondoId && Number(scopeCondoId) > 0) {
+    const cid = Number(scopeCondoId);
+    where.push(`(
+      (p.ticket_id IS NULL AND p.session_name = '')
+      OR EXISTS (SELECT 1 FROM tickets tk WHERE tk.id = p.ticket_id AND tk.condo_id = ?)
+      OR EXISTS (SELECT 1 FROM session_configs sc WHERE sc.session_name = p.session_name AND sc.condo_id = ?)
+    )`);
+    params.push(cid, cid);
   }
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const orderSql =
+    status === 'resolved'
+      ? 'ORDER BY p.resolved_at DESC, p.id DESC'
+      : status === 'all'
+        ? "ORDER BY CASE p.status WHEN 'open' THEN 0 ELSE 1 END ASC, CASE p.priority WHEN 'urgent' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END ASC, p.created_at DESC, p.id DESC"
+        : "ORDER BY CASE p.priority WHEN 'urgent' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END ASC, p.created_at DESC, p.id DESC";
   return db
-    .prepare(
-      `SELECT * FROM pinned_notes
-       WHERE status = 'open'
-       ORDER BY
-         CASE priority WHEN 'urgent' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END ASC,
-         created_at DESC, id DESC
-       LIMIT ?`
-    )
-    .all(safeLimit)
+    .prepare(`SELECT p.* FROM pinned_notes p ${whereSql} ${orderSql} LIMIT ?`)
+    .all(...params, safeLimit)
     .map(formatPinnedNote);
 }
 
@@ -2233,6 +2280,7 @@ function getMetrics() {
 
 module.exports = {
   db,
+  DB_PATH,
   DATA_DIR,
   PERMISSION_KEYS,
   DEFAULT_OPERATOR_PERMISSIONS,
@@ -2248,6 +2296,7 @@ module.exports = {
   listUsers,
   createUser,
   updateUser,
+  bumpUserTokenVersion,
   updateUserPassword,
   deleteUser,
   listCondos,

@@ -1,4 +1,4 @@
-﻿param(
+param(
   [string]$Version = "",
   [string]$Notes = "",
   [switch]$SkipZip
@@ -110,7 +110,7 @@ if ($LASTEXITCODE -gt 7) {
 
 # Security leak audit inside dist\CentralZap24h before packaging
 $leakFiles = Get-ChildItem -Path $ReleaseDir -Recurse -Force -ErrorAction SilentlyContinue |
-  Where-Object { $_.FullName -match '\\(data|tokens)(\\|$)|\.sqlite|\.auth\.secret|server\.log|update-config\.json|copilot-config\.json' }
+  Where-Object { $_.FullName -match '\\(data|tokens)(\\|$)|\.sqlite|\.auth\.secret|\.master\.key|server\.log|update-config\.json|copilot-config\.json' }
 if ($leakFiles -and $leakFiles.Count -gt 0) {
   throw "VAZAMENTO DETECTADO em $ReleaseDir : $($leakFiles[0].FullName)"
 }
@@ -173,7 +173,7 @@ if (-not $SkipZip) {
   [System.IO.Compression.ZipFile]::CreateFromDirectory($ReleaseDir, $ZipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
 
   $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
-  $zipLeaks = @($zip.Entries | Where-Object { $_.FullName -match '(^|/|\\)(data|tokens)(/|\\)|\.sqlite|\.auth\.secret|server\.log|update-config\.json|copilot-config\.json' })
+  $zipLeaks = @($zip.Entries | Where-Object { $_.FullName -match '(^|/|\\)(data|tokens)(/|\\)|\.sqlite|\.auth\.secret|\.master\.key|server\.log|update-config\.json|copilot-config\.json' })
   $zip.Dispose()
   if ($zipLeaks.Count -gt 0) {
     throw "VAZAMENTO DETECTADO no ZIP: $($zipLeaks[0].FullName)"

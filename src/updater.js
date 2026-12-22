@@ -4,6 +4,7 @@ const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { encryptSecret, decryptSecret, isEncryptedSecret } = require('./secretBox');
 
 const PKG_PATH = path.join(__dirname, '..', 'package.json');
 let PKG = { version: '1.2.0', centralzap: {} };
@@ -185,8 +186,19 @@ class AutoUpdater {
       }
     } catch {}
     const repo = String(saved.githubRepo || DEFAULT_GITHUB_REPO || '').trim();
-    const token = String(saved.githubToken || process.env.WPP_GITHUB_TOKEN || '').trim();
+    const rawToken = String(saved.githubToken || '').trim();
+    const token = String(decryptSecret(rawToken) || process.env.WPP_GITHUB_TOKEN || '').trim();
     const autoCheck = saved.autoCheck !== undefined ? Boolean(saved.autoCheck) : true;
+    if (rawToken && !isEncryptedSecret(rawToken)) {
+      try {
+        if (!fs.existsSync(this.dataDir)) fs.mkdirSync(this.dataDir, { recursive: true });
+        fs.writeFileSync(
+          this.configFile,
+          JSON.stringify({ githubRepo: repo, githubToken: encryptSecret(decryptSecret(rawToken)), autoCheck }, null, 2),
+          { mode: 0o600 }
+        );
+      } catch {}
+    }
     return { githubRepo: repo, githubToken: token, autoCheck };
   }
 
@@ -206,7 +218,11 @@ class AutoUpdater {
     this.config = { githubRepo: nextRepo, githubToken: nextToken, autoCheck: nextAuto };
     try {
       if (!fs.existsSync(this.dataDir)) fs.mkdirSync(this.dataDir, { recursive: true });
-      fs.writeFileSync(this.configFile, JSON.stringify(this.config, null, 2), { mode: 0o600 });
+      const persisted = {
+        ...this.config,
+        githubToken: encryptSecret(this.config.githubToken),
+      };
+      fs.writeFileSync(this.configFile, JSON.stringify(persisted, null, 2), { mode: 0o600 });
     } catch (err) {
       throw new Error('Não foi possível salvar a configuração de atualização: ' + err.message);
     }

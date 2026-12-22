@@ -4810,6 +4810,18 @@
         return { label: 'Removeu balão', pillCls: 'system', entryCls: 'scope-system' };
       case 'system_update':
         return { label: 'Atualizou sistema', pillCls: 'system', entryCls: 'scope-system' };
+      case 'auth_login_failed':
+        return { label: 'Login inválido', pillCls: 'everyone', entryCls: 'scope-everyone' };
+      case 'auth_bruteforce_blocked':
+        return { label: 'Bloqueio brute-force', pillCls: 'everyone', entryCls: 'scope-everyone' };
+      case 'security_access_denied':
+        return { label: 'Acesso negado', pillCls: 'everyone', entryCls: 'scope-everyone' };
+      case 'security_origin_blocked':
+        return { label: 'CSRF/CORS bloqueado', pillCls: 'everyone', entryCls: 'scope-everyone' };
+      case 'security_upload_blocked':
+        return { label: 'Upload bloqueado', pillCls: 'everyone', entryCls: 'scope-everyone' };
+      case 'backup_manual':
+        return { label: 'Backup manual', pillCls: 'system', entryCls: 'scope-system' };
       default:
         return { label: action || 'Evento', pillCls: 'system', entryCls: 'scope-system' };
     }
@@ -5078,6 +5090,12 @@
   function syncEditUserPermInputs() {
     const isSup = $('euRole')?.value === 'admin';
     $('euPermsHint')?.classList.toggle('hidden', !isSup);
+    const euCondo = $('euCondo');
+    if (euCondo) {
+      euCondo.disabled = isSup;
+      if (isSup) euCondo.value = '';
+    }
+    $('euCondoWrap')?.classList.toggle('hidden', isSup);
     const checkboxes = [
       $('euPermDelete'),
       $('euPermForward'),
@@ -5096,6 +5114,16 @@
     });
   }
 
+  function populateCondoSelect(selEl, selectedId = null) {
+    if (!selEl) return;
+    const opts = ['<option value="">Central completa (todos os condomínios)</option>'];
+    for (const c of state.condos || []) {
+      const sel = selectedId && Number(selectedId) === Number(c.id) ? ' selected' : '';
+      opts.push(`<option value="${Number(c.id)}"${sel}>${esc(c.name)}</option>`);
+    }
+    selEl.innerHTML = opts.join('');
+  }
+
   function openEditUserModal(userId) {
     const u = state.users.find((x) => x.id === Number(userId));
     if (!u) return;
@@ -5110,6 +5138,7 @@
     $('euActive').checked = u.active !== false;
     $('euActive').disabled = isSelf;
     $('euNewPass').value = '';
+    populateCondoSelect($('euCondo'), u.role === 'admin' ? null : u.condo_id);
 
     const p = u.permissions || {};
     $('euPermDelete').checked = p.can_delete_messages !== false;
@@ -5144,10 +5173,12 @@
     if (password && password.length < 8) {
       return toast('A nova senha deve ter pelo menos 8 caracteres.', true);
     }
+    const condo_id = role === 'admin' ? null : ($('euCondo')?.value ? Number($('euCondo').value) : null);
     const payload = {
       name: $('euName').value.trim(),
       username: $('euEmail').value.trim(),
       role,
+      condo_id,
       active: $('euActive').checked,
       permissions: {
         can_delete_messages: $('euPermDelete').checked,
@@ -5193,6 +5224,7 @@
             <div class="user-row-name">
               ${esc(u.name)}
               <span class="pill ${u.role === 'admin' ? 'ok' : ''}">${u.role === 'admin' ? 'Supervisor' : 'Operador'}</span>
+              ${u.role !== 'admin' && u.condo_name ? `<span class="pill">${esc('Condomínio: ' + u.condo_name)}</span>` : ''}
               ${inactive ? '<span class="pill off">Suspenso</span>' : ''}
               ${isSelf ? '<span class="mono">(Você)</span>' : ''}
             </div>
@@ -5242,6 +5274,7 @@
     const isAdmin = state.user.role === 'admin';
     $('adminUsersSection')?.classList.toggle('hidden', !isAdmin);
     if (isAdmin) {
+      populateCondoSelect($('newUserCondo'), null);
       try {
         const res = await api('/api/users');
         state.users = res.users || [];
@@ -5302,14 +5335,16 @@
     const username = $('newUserEmail').value.trim();
     const password = $('newUserPass').value;
     const role = $('newUserRole').value;
+    const condo_id = role === 'admin' ? null : ($('newUserCondo')?.value ? Number($('newUserCondo').value) : null);
     if (!name || !username || !password) return toast('Preencha nome, usuário e senha.', true);
     if (password.length < 8) return toast('A senha deve ter pelo menos 8 caracteres.', true);
     try {
-      const res = await api('/api/users', 'POST', { name, username, password, role });
+      const res = await api('/api/users', 'POST', { name, username, password, role, condo_id });
       state.users.push(res.user);
       $('newUserName').value = '';
       $('newUserEmail').value = '';
       $('newUserPass').value = '';
+      if ($('newUserCondo')) $('newUserCondo').value = '';
       renderAccountUsers();
       toast(`Usuário "${res.user.name}" cadastrado!`);
     } catch (err) {

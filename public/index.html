@@ -893,6 +893,14 @@
             </select>
           </div>
         </div>
+        <div class="row-gap">
+          <div style="flex:1">
+            <label for="newUserCondo">Escopo / Condomínio (opcional)</label>
+            <select id="newUserCondo">
+              <option value="">Central completa (todos os condomínios)</option>
+            </select>
+          </div>
+        </div>
         <button id="btnAddUser" class="btn secondary sm">Cadastrar Usuário</button>
         <div id="accountUsersList" class="users-list mt-12"></div>
       </div>
@@ -932,6 +940,15 @@
         <div style="flex:1">
           <label for="euNewPass">Redefinir senha (opcional)</label>
           <input id="euNewPass" type="password" placeholder="Deixe vazio para manter" autocomplete="new-password" />
+        </div>
+      </div>
+
+      <div id="euCondoWrap" class="row-gap">
+        <div style="flex:1">
+          <label for="euCondo">Escopo / Condomínio (opcional)</label>
+          <select id="euCondo">
+            <option value="">Central completa (todos os condomínios)</option>
+          </select>
         </div>
       </div>
 

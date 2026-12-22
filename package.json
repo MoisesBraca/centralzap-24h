@@ -1,6 +1,6 @@
 {
     "name":  "centralzap-24h",
-    "version":  "1.4.1",
+    "version":  "1.4.2",
     "private":  true,
     "description":  "CentralZap 24h — Central Multi-WhatsApp para Portaria Remota",
     "main":  "src/server.js",
@@ -13,6 +13,6 @@
                     "build:exe":  "powershell -ExecutionPolicy Bypass -File build/build-release.ps1"
                 },
     "dependencies":  {
-                         "@wppconnect-team/wppconnect":  "latest"
+                         "@wppconnect-team/wppconnect":  "^2.4.8"
                      }
 }

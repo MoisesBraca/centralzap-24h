@@ -4,9 +4,10 @@ const path = require('path');
 
 const DATA_DIR = process.env.WPP_DATA_DIR || path.join(__dirname, '..', 'data');
 const SECRET_ENV = process.env.WPP_CRM_SECRET || '';
-// 0 = persistent session (never expires by clock; only logout or account suspension ends it)
-const TOKEN_TTL_HOURS = process.env.WPP_TOKEN_TTL_HOURS !== undefined ? Number(process.env.WPP_TOKEN_TTL_HOURS) : 0;
+// Default: 24h sliding session (override with WPP_TOKEN_TTL_HOURS=0 only if explicitly desired)
+const TOKEN_TTL_HOURS = process.env.WPP_TOKEN_TTL_HOURS !== undefined ? Number(process.env.WPP_TOKEN_TTL_HOURS) : 24;
 const TOKEN_TTL_MS = TOKEN_TTL_HOURS > 0 ? TOKEN_TTL_HOURS * 60 * 60 * 1000 : 0;
+const TOKEN_TTL_SECONDS = TOKEN_TTL_HOURS > 0 ? Math.round(TOKEN_TTL_HOURS * 3600) : 365 * 24 * 60 * 60;
 
 let cachedSecret = null;
 function getSecret() {
@@ -28,7 +29,8 @@ function getSecret() {
     return cachedSecret;
   } catch {
     if ((process.env.NODE_ENV || 'development') !== 'production') {
-      cachedSecret = 'dev-only-insecure-secret-change-me';
+      cachedSecret = crypto.randomBytes(32).toString('hex');
+      console.warn('[auth] Aviso: falha ao gravar .auth.secret; usando segredo aleatório efêmero em memória.');
       return cachedSecret;
     }
     throw new Error('WPP_CRM_SECRET não definido (mínimo 16 caracteres).');
@@ -70,7 +72,9 @@ function verifyPassword(password, stored) {
 }
 
 function signToken(payload) {
-  const data = Buffer.from(JSON.stringify({ ...payload, iat: Date.now() })).toString('base64url');
+  const data = Buffer.from(
+    JSON.stringify({ ...payload, jti: crypto.randomBytes(8).toString('hex'), iat: Date.now() })
+  ).toString('base64url');
   const sig = crypto.createHmac('sha256', getSecret()).update(data).digest('base64url');
   return `${data}.${sig}`;
 }
@@ -98,4 +102,6 @@ module.exports = {
   verifyPassword,
   signToken,
   verifyToken,
+  TOKEN_TTL_HOURS,
+  TOKEN_TTL_SECONDS,
 };

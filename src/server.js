@@ -10,6 +10,8 @@ const { WppManager, MEDIA_DIR, AVATARS_DIR, normalizeRecipient } = require('./wp
 const { showWindowsToast } = require('./winNotify');
 const { AutoUpdater, CURRENT_VERSION } = require('./updater');
 const { CopilotService } = require('./copilot');
+const validators = require('./validators');
+const { BackupManager } = require('./backup');
 
 const PORT = Number(process.env.PORT || 3456);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -17,12 +19,22 @@ const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const NODE_ENV = process.env.NODE_ENV || 'development';
 const INTERNAL_TOKEN = process.env.WPP_INTERNAL_TOKEN || crypto.randomBytes(24).toString('hex');
 
-const sseClients = new Set(); // { res, user }
+const sseClients = new Set(); // { res, userId, role, canViewAudit, condoId }
 const trayClients = new Set();
 let uiFocused = false;
 let desktopNotificationsEnabled = true;
+const backupManager = new BackupManager({ db: db.db, dataDir: db.DATA_DIR });
 
 // --- Security helpers ---
+const CORS_ALLOWED_ORIGINS = new Set(
+  String(process.env.CORS_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, '').toLowerCase())
+    .filter(Boolean)
+);
+const securityEventThrottle = new Map();
+const loginFailBuckets = new Map();
+
 function getRequestIp(req) {
   const remote = req.socket?.remoteAddress || '';
   if (remote === '::1' || remote === '::ffff:127.0.0.1' || remote === '127.0.0.1') return remote;
@@ -38,14 +50,161 @@ function isLoopbackIp(ip) {
   return ip === '::1' || ip === '127.0.0.1' || ip === '::ffff:127.0.0.1' || ip.startsWith('::ffff:127.');
 }
 
-function setSecurityHeaders(res, { api = false } = {}) {
+function isHttpsRequest(req) {
+  if (req.socket?.encrypted) return true;
+  if (process.env.TRUST_PROXY === '1') {
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    if (proto === 'https') return true;
+  }
+  return false;
+}
+
+function isOriginAllowed(req, originRaw) {
+  const origin = String(originRaw || '').trim().replace(/\/+$/, '').toLowerCase();
+  if (!origin) return { allowed: true, crossOrigin: false };
+  const host = String(req.headers.host || '').trim().toLowerCase();
+  if (host && (origin === `http://${host}` || origin === `https://${host}`)) {
+    return { allowed: true, crossOrigin: false };
+  }
+  if (CORS_ALLOWED_ORIGINS.has(origin)) {
+    return { allowed: true, crossOrigin: true };
+  }
+  return { allowed: false, crossOrigin: true };
+}
+
+function checkOriginPolicy(req, res) {
+  const originHeader = req.headers.origin;
+  const method = String(req.method || 'GET').toUpperCase();
+  const isMutating = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
+
+  if (originHeader) {
+    const check = isOriginAllowed(req, originHeader);
+    if (check.allowed && check.crossOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', String(originHeader).trim());
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Internal-Token');
+    }
+    if (method === 'OPTIONS') {
+      if (check.allowed) {
+        res.writeHead(204);
+        res.end();
+      } else {
+        sendJson(res, 403, { error: 'Origem não autorizada (CORS).' });
+      }
+      return false;
+    }
+    if (!check.allowed && isMutating && !hasValidInternalToken(req)) {
+      recordSecurityEvent({
+        action: 'security_origin_blocked',
+        req,
+        detail: `Bloqueada requisição ${method} ${req.url} de origem não autorizada: ${String(originHeader).slice(0, 120)}`,
+        alertSupervisor: true,
+        throttleKey: `origin:${getRequestIp(req)}`,
+      });
+      sendJson(res, 403, { error: 'Origem da requisição não autorizada.' });
+      return false;
+    }
+    return true;
+  }
+
+  if (method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return false;
+  }
+
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (isMutating && secFetchSite === 'cross-site' && !hasValidInternalToken(req)) {
+    recordSecurityEvent({
+      action: 'security_origin_blocked',
+      req,
+      detail: `Bloqueada requisição cross-site (${method} ${req.url}) via Sec-Fetch-Site.`,
+      alertSupervisor: true,
+      throttleKey: `cross-site:${getRequestIp(req)}`,
+    });
+    sendJson(res, 403, { error: 'Requisição cross-site bloqueada por segurança.' });
+    return false;
+  }
+  return true;
+}
+
+function getUserCondoScope(user) {
+  if (!user || user.role === 'admin') return null;
+  const cid = Number(user.condo_id || 0);
+  return Number.isInteger(cid) && cid > 0 ? cid : null;
+}
+
+function canUserAccessSession(user, sessionName) {
+  const scope = getUserCondoScope(user);
+  if (scope === null) return true;
+  if (!sessionName) return false;
+  const cfg = db.getSessionConfig(sessionName);
+  return Number(cfg?.condo_id || 0) === scope;
+}
+
+function canUserAccessTicket(user, ticket) {
+  const scope = getUserCondoScope(user);
+  if (scope === null) return true;
+  if (!ticket) return false;
+  if (Number(ticket.condo_id || 0) === scope) return true;
+  return canUserAccessSession(user, ticket.session_name);
+}
+
+function filterSessionsByScope(sessions, user) {
+  const scope = getUserCondoScope(user);
+  if (scope === null) return sessions;
+  return (sessions || []).filter((s) => {
+    const name = typeof s === 'string' ? s : s?.name || s?.session_name || '';
+    return canUserAccessSession(user, name);
+  });
+}
+
+function recordSecurityEvent({ action, req = null, user = null, detail = '', alertSupervisor = false, throttleKey = '' }) {
+  try {
+    const now = Date.now();
+    if (throttleKey) {
+      const last = securityEventThrottle.get(throttleKey) || 0;
+      if (now - last < 60 * 1000) return;
+      securityEventThrottle.set(throttleKey, now);
+      if (securityEventThrottle.size > 2000) {
+        for (const [k, t] of securityEventThrottle) if (now - t > 5 * 60 * 1000) securityEventThrottle.delete(k);
+      }
+    }
+    const ip = req ? getRequestIp(req) : '';
+    const actorName = user?.name || 'Sistema / Anônimo';
+    const actorEmail = user?.email || ip || 'desconhecido';
+    const actorRole = user?.role || 'system';
+    const safeDetail = String(detail || '').slice(0, 600);
+    db.createAuditLog({
+      action,
+      actor_user_id: user?.id || null,
+      actor_name: actorName,
+      actor_email: actorEmail,
+      actor_role: actorRole,
+      original_body: safeDetail,
+    });
+    if (alertSupervisor) {
+      broadcast('audit-alert', {
+        action,
+        label: formatAuditActionLabel(action),
+        detail: safeDetail,
+        actor_name: actorName,
+        created_at: new Date().toISOString(),
+      });
+    }
+  } catch {}
+}
+
+function setSecurityHeaders(req, res, { api = false } = {}) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
-  // CSP: allow self + inline styles/scripts already used by the panel; images/media from self + data/blob for previews
+  // CSP: allow self + inline styles already used by the panel; scripts strictly from self
   res.setHeader('Content-Security-Policy', [
     "default-src 'self'",
     "script-src 'self'",
@@ -58,6 +217,9 @@ function setSecurityHeaders(res, { api = false } = {}) {
     "base-uri 'self'",
     "form-action 'self'",
   ].join('; '));
+  if (isHttpsRequest(req) || (process.env.FORCE_HTTPS === '1' && !isLoopbackIp(getRequestIp(req)))) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   if (api) res.setHeader('Cache-Control', 'no-store');
 }
 
@@ -122,14 +284,13 @@ function getAuthUser(req, { allowQueryToken = false, allowCookie = true } = {}) 
   if (!payload || !payload.userId) return null;
   const user = db.getUserById(payload.userId);
   if (!user || !user.active) return null;
+  if (Number(payload.tv || 1) !== Number(user.token_version || 1)) return null;
   return { ...user, tokenPayload: payload };
 }
 
-function setAuthCookie(res, token) {
-  const secure = process.env.COOKIE_SECURE === '1' ? '; Secure' : '';
-  const ttlHours = process.env.WPP_TOKEN_TTL_HOURS !== undefined ? Number(process.env.WPP_TOKEN_TTL_HOURS) : 0;
-  // Default: 365 days persistent session (never drops during 24h shifts; slides on /api/auth/me)
-  const maxAge = ttlHours > 0 ? Math.round(ttlHours * 60 * 60) : 365 * 24 * 60 * 60;
+function setAuthCookie(req, res, token) {
+  const secure = process.env.COOKIE_SECURE === '1' || isHttpsRequest(req) ? '; Secure' : '';
+  const maxAge = auth.TOKEN_TTL_SECONDS;
   res.setHeader('Set-Cookie', `wpp_token=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure}`);
 }
 
@@ -144,6 +305,13 @@ function requireAuth(req, res, { allowQueryToken = false, allowCookie = true, ro
     return null;
   }
   if (roles && !roles.includes(user.role)) {
+    recordSecurityEvent({
+      action: 'security_access_denied',
+      req,
+      user,
+      detail: `Acesso negado em ${req.method} ${req.url} (perfil ${user.role})`,
+      throttleKey: `denied:${user.id}:${req.url}`,
+    });
     sendJson(res, 403, { error: 'Sem permissão para esta ação.' });
     return null;
   }
@@ -192,8 +360,26 @@ function formatAuditActionLabel(action) {
     pin_reopen: 'Reabriu balão de plantão',
     pin_delete: 'Removeu balão de plantão',
     system_update: 'Atualizou o sistema',
+    auth_login_failed: 'Tentativa de login inválida',
+    auth_bruteforce_blocked: 'Bloqueio por excesso de tentativas de login',
+    security_access_denied: 'Acesso negado (permissão/condomínio)',
+    security_origin_blocked: 'Origem cross-site bloqueada (CSRF/CORS)',
+    security_upload_blocked: 'Upload suspeito bloqueado',
+    backup_manual: 'Backup manual do banco de dados',
   };
   return map[action] || action || 'Evento';
+}
+
+function revokeUserSse(userId) {
+  if (!userId) return;
+  for (const entry of sseClients) {
+    if (entry.userId !== userId) continue;
+    try {
+      entry.res.write(`event: permissions-updated\ndata: ${JSON.stringify({ revoked: true })}\n\n`);
+      entry.res.end();
+    } catch {}
+    sseClients.delete(entry);
+  }
 }
 
 function notifyUserPermissionsChanged(updatedUser, { deleted = false } = {}) {
@@ -208,6 +394,7 @@ function notifyUserPermissionsChanged(updatedUser, { deleted = false } = {}) {
       } else {
         entry.role = updatedUser.role;
         entry.canViewAudit = db.hasPermission(updatedUser, 'can_view_audit');
+        entry.condoId = getUserCondoScope(updatedUser);
         entry.res.write(`event: permissions-updated\ndata: ${JSON.stringify({ user: updatedUser })}\n\n`);
       }
     } catch {
@@ -216,15 +403,62 @@ function notifyUserPermissionsChanged(updatedUser, { deleted = false } = {}) {
   }
 }
 
+function eventAllowedForCondoScope(eventName, payload, condoId) {
+  if (!condoId || !payload) return true;
+  const scope = Number(condoId);
+  const checkSession = (sName) => sName && Number(db.getSessionConfig(sName)?.condo_id || 0) === scope;
+  const checkTicketId = (tid) => {
+    const tk = tid ? db.getTicketById(Number(tid)) : null;
+    if (!tk) return false;
+    return Number(tk.condo_id || 0) === scope || checkSession(tk.session_name);
+  };
+  if (eventName === 'ticket-update') {
+    return Number(payload.condo_id || 0) === scope || checkSession(payload.session_name);
+  }
+  if (eventName === 'message') {
+    if (payload.ticket) return Number(payload.ticket.condo_id || 0) === scope || checkSession(payload.ticket.session_name);
+    return checkTicketId(payload.ticket_id) || checkSession(payload.session_name || payload.message?.session_name);
+  }
+  if (eventName === 'message-deleted' || eventName === 'messages-synced') {
+    return checkTicketId(payload.ticket_id);
+  }
+  if (eventName === 'call-event') {
+    return checkSession(payload.sessionName) || checkTicketId(payload.ticketId);
+  }
+  if (eventName === 'pin-updated' && payload.pin) {
+    const p = payload.pin;
+    if (!p.ticket_id && !p.session_name) return true;
+    return checkTicketId(p.ticket_id) || checkSession(p.session_name);
+  }
+  if (eventName === 'radar-updated' && payload.radar) {
+    return checkTicketId(payload.radar.ticket_id);
+  }
+  if (eventName === 'presence') {
+    return checkSession(payload.sessionName) || checkTicketId(payload.ticketId);
+  }
+  return true;
+}
+
 function broadcast(eventName, payload) {
   for (const entry of sseClients) {
     try {
       const canAudit = entry.role === 'admin' || Boolean(entry.canViewAudit);
       // Real-time audit alerts must NEVER leak to users without audit permission
       if (eventName === 'audit-alert' && !canAudit) continue;
+      if (entry.condoId && !eventAllowedForCondoScope(eventName, payload, entry.condoId)) continue;
 
       let outPayload = payload;
-      if (!canAudit && eventName === 'message-deleted' && payload) {
+      if (entry.condoId && eventName === 'sessions' && payload) {
+        const allowName = (s) => {
+          const name = typeof s === 'string' ? s : s?.name || s?.session_name || '';
+          return name && Number(db.getSessionConfig(name)?.condo_id || 0) === Number(entry.condoId);
+        };
+        outPayload = {
+          sessions: (payload.sessions || []).filter(allowName),
+          savedSessions: (payload.savedSessions || []).filter(allowName),
+          sessionConfigs: (payload.sessionConfigs || []).filter((c) => Number(c.condo_id || 0) === Number(entry.condoId)),
+        };
+      } else if (!canAudit && eventName === 'message-deleted' && payload) {
         outPayload = {
           wa_id: payload.wa_id,
           ticket_id: payload.ticket_id,
@@ -526,14 +760,14 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
-function readJsonBody(req, maxBytes = 30 * 1024 * 1024) {
+function readJsonBody(req, maxBytes = 256 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on('data', (chunk) => {
       size += chunk.length;
       if (size > maxBytes) {
-        reject(new Error('Arquivo/payload muito grande (limite 30MB).'));
+        reject(new Error('Arquivo/payload muito grande (limite excedido).'));
         req.destroy();
         return;
       }
@@ -590,7 +824,22 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = url.pathname;
   const isApi = pathname.startsWith('/api/');
-  setSecurityHeaders(res, { api: isApi });
+
+  // Optional HTTPS enforcement when exposed behind a reverse proxy / public host
+  if (process.env.FORCE_HTTPS === '1' && !isHttpsRequest(req) && !isLoopbackIp(getRequestIp(req))) {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      const safeHost = String(req.headers.host || '').replace(/[^a-zA-Z0-9.:[\]-]/g, '');
+      if (safeHost) {
+        res.writeHead(301, { Location: `https://${safeHost}${req.url}` });
+        res.end();
+        return;
+      }
+    }
+    return sendJson(res, 426, { error: 'HTTPS obrigatório.' });
+  }
+
+  setSecurityHeaders(req, res, { api: isApi });
+  if (!checkOriginPolicy(req, res)) return;
 
   try {
     // --- Public (no auth) ---
@@ -617,8 +866,8 @@ const server = http.createServer(async (req, res) => {
       }
       if (password.length < 8) return sendJson(res, 400, { error: 'A senha deve ter pelo menos 8 caracteres.' });
       const user = db.createUser({ name, username: login, password, role: 'admin', condo_id: null });
-      const token = auth.signToken({ userId: user.id, role: user.role });
-      setAuthCookie(res, token);
+      const token = auth.signToken({ userId: user.id, role: user.role, tv: user.token_version || 1 });
+      setAuthCookie(req, res, token);
       return sendJson(res, 201, { user });
     }
 
@@ -628,22 +877,56 @@ const server = http.createServer(async (req, res) => {
       const login = db.normalizeLogin(body.username || body.email);
       const password = String(body.password || '');
       if (!login || !password) return sendJson(res, 400, { error: 'Informe usuário e senha.' });
+
+      // Per-account brute-force protection
+      const now = Date.now();
+      const failKey = `${login}:${getRequestIp(req) || 'unknown'}`;
+      let failBucket = loginFailBuckets.get(failKey);
+      if (!failBucket || now - failBucket.start > 15 * 60 * 1000) {
+        failBucket = { start: now, count: 0 };
+      }
+      if (failBucket.count >= 10) {
+        recordSecurityEvent({
+          action: 'auth_bruteforce_blocked',
+          req,
+          detail: `Bloqueadas tentativas excessivas de login para "${login}" (IP: ${getRequestIp(req)})`,
+          alertSupervisor: true,
+          throttleKey: `bf:${failKey}`,
+        });
+        return sendJson(res, 429, { error: 'Muitas tentativas para esta conta. Aguarde 15 minutos.' });
+      }
+
       const user = db.getUserByLogin(login);
       if (!user || !user.active || !auth.verifyPassword(password, user.password_hash)) {
+        failBucket.count += 1;
+        loginFailBuckets.set(failKey, failBucket);
+        recordSecurityEvent({
+          action: 'auth_login_failed',
+          req,
+          detail: `Falha de login para "${login}" (tentativa ${failBucket.count}, IP: ${getRequestIp(req)})`,
+          alertSupervisor: failBucket.count >= 5,
+        });
         return sendJson(res, 401, { error: 'Usuário ou senha inválidos.' });
       }
+      loginFailBuckets.delete(failKey);
       // Seamlessly upgrade legacy PBKDF2 hashes to scrypt on login
       if (!String(user.password_hash || '').startsWith('scrypt:')) {
         try {
           db.updateUserPassword(user.id, password);
         } catch {}
       }
-      const token = auth.signToken({ userId: user.id, role: user.role });
-      setAuthCookie(res, token);
-      return sendJson(res, 200, { user: db.getUserById(user.id) });
+      const freshUser = db.getUserById(user.id);
+      const token = auth.signToken({ userId: freshUser.id, role: freshUser.role, tv: freshUser.token_version || 1 });
+      setAuthCookie(req, res, token);
+      return sendJson(res, 200, { user: freshUser });
     }
 
     if (req.method === 'POST' && pathname === '/api/auth/logout') {
+      const existing = getAuthUser(req, { allowCookie: true });
+      if (existing) {
+        try { db.bumpUserTokenVersion(existing.id); } catch {}
+        revokeUserSse(existing.id);
+      }
       clearAuthCookie(res);
       return sendJson(res, 200, { ok: true });
     }
@@ -689,12 +972,29 @@ const server = http.createServer(async (req, res) => {
       const isAvatar = pathname.startsWith('/avatars/');
       const baseDir = isAvatar ? AVATARS_DIR : MEDIA_DIR;
       const safeFile = path.basename(pathname);
-      if (!isAvatar && !db.hasPermission(mediaUser, 'can_view_audit')) {
-        const deletedRow = db.db
-          .prepare('SELECT deleted FROM messages WHERE media_url = ? ORDER BY deleted ASC LIMIT 1')
-          .get(`/media/${safeFile}`);
-        if (deletedRow && deletedRow.deleted) {
+      const mediaScope = getUserCondoScope(mediaUser);
+      if (!isAvatar && (!db.hasPermission(mediaUser, 'can_view_audit') || mediaScope !== null)) {
+        const mediaRows = db.db
+          .prepare('SELECT ticket_id, session_name, deleted FROM messages WHERE media_url = ?')
+          .all(`/media/${safeFile}`);
+        if (!db.hasPermission(mediaUser, 'can_view_audit') && mediaRows.length > 0 && mediaRows.every((r) => r.deleted)) {
           return sendJson(res, 403, { error: 'Mídia restrita à auditoria de supervisores.' });
+        }
+        if (mediaScope !== null && mediaRows.length > 0) {
+          const canSeeAny = mediaRows.some((r) => {
+            if (r.ticket_id) return canUserAccessTicket(mediaUser, db.getTicketById(r.ticket_id));
+            return canUserAccessSession(mediaUser, r.session_name);
+          });
+          if (!canSeeAny) {
+            recordSecurityEvent({
+              action: 'security_access_denied',
+              req,
+              user: mediaUser,
+              detail: `Tentativa de acesso a mídia fora do condomínio: ${safeFile}`,
+              throttleKey: `media:${mediaUser.id}:${safeFile}`,
+            });
+            return sendJson(res, 403, { error: 'Mídia fora do escopo do seu condomínio.' });
+          }
         }
       }
       const fullPath = path.join(baseDir, safeFile);
@@ -703,11 +1003,16 @@ const server = http.createServer(async (req, res) => {
         return res.end(JSON.stringify({ error: 'Arquivo não encontrado.' }));
       }
       const ext = path.extname(fullPath).toLowerCase();
-      res.writeHead(200, {
-        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+      const knownMime = MIME_TYPES[ext];
+      const headers = {
+        'Content-Type': knownMime || 'application/octet-stream',
         'Cache-Control': 'private, max-age=86400, immutable',
         'X-Content-Type-Options': 'nosniff',
-      });
+      };
+      if (!knownMime) {
+        headers['Content-Disposition'] = `attachment; filename="${safeFile.replace(/["\r\n]/g, '_')}"`;
+      }
+      res.writeHead(200, headers);
       fs.createReadStream(fullPath).pipe(res);
       return;
     }
@@ -718,6 +1023,10 @@ const server = http.createServer(async (req, res) => {
       const allowQueryToken = req.method === 'GET' && pathname === '/api/events';
       const currentUser = requireAuth(req, res, { allowQueryToken, allowCookie: true });
       if (!currentUser) return;
+      const scopeCondoId = getUserCondoScope(currentUser);
+      if (pathname !== '/api/events' && !requireRateLimit(req, res, { windowMs: 60 * 1000, max: 300, key: `api:${currentUser.id}` })) {
+        return;
+      }
 
       if (req.method === 'POST' && pathname === '/api/system/shutdown') {
         if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas administradores.' });
@@ -758,8 +1067,8 @@ const server = http.createServer(async (req, res) => {
 
       if (req.method === 'GET' && pathname === '/api/auth/me') {
         const fresh = db.getUserById(currentUser.id);
-        // Refresh cookie silently so persistent sessions stay active indefinitely
-        if (fresh) setAuthCookie(res, auth.signToken({ userId: fresh.id, role: fresh.role }));
+        // Refresh cookie silently so active shifts keep a sliding session
+        if (fresh) setAuthCookie(req, res, auth.signToken({ userId: fresh.id, role: fresh.role, tv: fresh.token_version || 1 }));
         return sendJson(res, 200, { user: fresh });
       }
 
@@ -775,8 +1084,9 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 400, { error: 'Senha atual incorreta. Sua senha não foi alterada.' });
         }
         const updatedUser = db.updateUserPassword(currentUser.id, newPass);
-        const freshToken = auth.signToken({ userId: updatedUser.id, role: updatedUser.role });
-        setAuthCookie(res, freshToken);
+        revokeUserSse(currentUser.id);
+        const freshToken = auth.signToken({ userId: updatedUser.id, role: updatedUser.role, tv: updatedUser.token_version || 1 });
+        setAuthCookie(req, res, freshToken);
         db.createAuditLog({
           action: 'password_change',
           actor_user_id: currentUser.id,
@@ -810,13 +1120,17 @@ const server = http.createServer(async (req, res) => {
           userId: currentUser.id,
           role: currentUser.role,
           canViewAudit: db.hasPermission(currentUser, 'can_view_audit'),
+          condoId: scopeCondoId,
         };
         sseClients.add(entry);
+        const sseSessionConfigs = scopeCondoId !== null
+          ? db.listSessionConfigs().filter((c) => Number(c.condo_id || 0) === scopeCondoId)
+          : db.listSessionConfigs();
         res.write(
           `event: sessions\ndata: ${JSON.stringify({
-            sessions: wpp.listSessions(),
-            savedSessions: wpp.listSavedSessions(),
-            sessionConfigs: db.listSessionConfigs(),
+            sessions: filterSessionsByScope(wpp.listSessions(), currentUser),
+            savedSessions: filterSessionsByScope(wpp.listSavedSessions(), currentUser),
+            sessionConfigs: sseSessionConfigs,
           })}\n\n`
         );
         req.on('close', () => {
@@ -832,11 +1146,17 @@ const server = http.createServer(async (req, res) => {
         const canAudit = db.hasPermission(currentUser, 'can_view_audit');
         const canReplies = db.hasPermission(currentUser, 'can_manage_replies');
         const auditDeletions24h = canAudit ? Number(db.listAuditLogs({ days: 1, limit: 10 }).stats?.deletions_24h || 0) : 0;
+        const visibleConfigs = scopeCondoId !== null
+          ? db.listSessionConfigs().filter((c) => Number(c.condo_id || 0) === scopeCondoId)
+          : db.listSessionConfigs();
+        const visibleCalls = scopeCondoId !== null
+          ? wpp.listActiveCalls().filter((c) => canUserAccessSession(currentUser, c.sessionName))
+          : wpp.listActiveCalls();
         return sendJson(res, 200, {
           user: db.getUserById(currentUser.id),
-          sessions: wpp.listSessions(),
-          savedSessions: wpp.listSavedSessions(),
-          sessionConfigs: db.listSessionConfigs(),
+          sessions: filterSessionsByScope(wpp.listSessions(), currentUser),
+          savedSessions: filterSessionsByScope(wpp.listSavedSessions(), currentUser),
+          sessionConfigs: visibleConfigs,
           users: isAdmin ? db.listUsers() : [],
           condos: db.listCondos(),
           tags: db.listTags(),
@@ -845,21 +1165,24 @@ const server = http.createServer(async (req, res) => {
           autoRules: canReplies ? db.listAutoRules() : [],
           webhooks: isAdmin ? db.listWebhooks() : [],
           auditDeletions24h,
-          pinnedNotes: db.listPinnedNotes({ status: 'open', limit: 100 }),
+          pinnedNotes: db.listPinnedNotes({ status: 'open', limit: 100, scopeCondoId }),
           updateState: updater.getPublicState(),
           copilotState: copilot.getPublicState(),
           condoRules: db.listCondoRules(),
-          radarItems: db.listTicketRadars(300),
-          activeCalls: wpp.listActiveCalls(),
+          radarItems: db.listTicketRadars(300, { scopeCondoId }),
+          activeCalls: visibleCalls,
         });
       }
 
       // Sessions (Celulares / Linhas da Portaria)
       if (req.method === 'GET' && pathname === '/api/sessions') {
+        const visibleConfigs = scopeCondoId !== null
+          ? db.listSessionConfigs().filter((c) => Number(c.condo_id || 0) === scopeCondoId)
+          : db.listSessionConfigs();
         return sendJson(res, 200, {
-          sessions: wpp.listSessions(),
-          savedSessions: wpp.listSavedSessions(),
-          sessionConfigs: db.listSessionConfigs(),
+          sessions: filterSessionsByScope(wpp.listSessions(), currentUser),
+          savedSessions: filterSessionsByScope(wpp.listSavedSessions(), currentUser),
+          sessionConfigs: visibleConfigs,
         });
       }
 
@@ -935,6 +1258,17 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 200, { ok: true });
         }
         if (req.method === 'POST' && action === 'sync') {
+          if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 10, key: `sync:${currentUser.id}` })) return;
+          if (!canUserAccessSession(currentUser, sessionName)) {
+            recordSecurityEvent({
+              action: 'security_access_denied',
+              req,
+              user: currentUser,
+              detail: `Tentativa de sincronizar sessão fora do condomínio: ${sessionName}`,
+              throttleKey: `sess:${currentUser.id}:${sessionName}`,
+            });
+            return sendJson(res, 403, { error: 'Esta conta WhatsApp não pertence ao seu condomínio.' });
+          }
           const client = wpp.getClient(sessionName);
           const stats = await wpp.syncInitialChats(sessionName, client);
           return sendJson(res, 200, { ok: true, ...stats });
@@ -943,23 +1277,37 @@ const server = http.createServer(async (req, res) => {
           if (!db.hasPermission(currentUser, 'can_start_chat')) {
             return sendJson(res, 403, { error: 'Seu perfil não tem permissão para iniciar novas conversas.' });
           }
-          const body = await readJsonBody(req);
+          if (!canUserAccessSession(currentUser, sessionName)) {
+            recordSecurityEvent({
+              action: 'security_access_denied',
+              req,
+              user: currentUser,
+              detail: `Tentativa de iniciar conversa em sessão fora do condomínio: ${sessionName}`,
+              throttleKey: `newchat:${currentUser.id}:${sessionName}`,
+            });
+            return sendJson(res, 403, { error: 'Esta conta WhatsApp não pertence ao seu condomínio.' });
+          }
+          const body = await readJsonBody(req, 32 * 1024);
           const chatId = normalizeRecipient(body.phone);
           if (!chatId) return sendJson(res, 400, { error: 'Informe um número válido com DDI+DDD.' });
+          const cfg = db.getSessionConfig(sessionName);
           const { ticket } = db.upsertTicketFromChat({
             sessionName,
             chatId,
-            contactName: body.name || chatId.split('@')[0],
+            contactName: String(body.name || chatId.split('@')[0]).slice(0, 120),
             isGroup: chatId.endsWith('@g.us'),
             lastMessageText: '',
             lastMessageAt: Date.now(),
             isOutbound: true,
           });
-          if (body.unit_info) {
-            db.updateTicket(ticket.id, { unit_info: body.unit_info });
+          const patchInit = {};
+          if (body.unit_info) patchInit.unit_info = String(body.unit_info).slice(0, 120);
+          if (cfg?.condo_id && !ticket.condo_id) patchInit.condo_id = cfg.condo_id;
+          if (Object.keys(patchInit).length) {
+            db.updateTicket(ticket.id, patchInit);
           }
           if (body.message) {
-            await wpp.sendText(sessionName, chatId, body.message, null, 'operator', currentUser);
+            await wpp.sendText(sessionName, chatId, String(body.message).slice(0, 4000), null, 'operator', currentUser);
           }
           const fresh = db.getTicketById(ticket.id);
           broadcast('ticket-update', fresh);
@@ -973,20 +1321,32 @@ const server = http.createServer(async (req, res) => {
           sessionName: url.searchParams.get('session') || 'all',
           search: url.searchParams.get('search') || '',
           limit: Number(url.searchParams.get('limit') || 1500),
+          scopeCondoId,
         });
         return sendJson(res, 200, { contacts });
       }
 
       if (req.method === 'POST' && pathname === '/api/contacts/open') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 60, key: `copen:${currentUser.id}` })) return;
         const body = await readJsonBody(req, 16 * 1024);
         if (!body.sessionName || !body.chatId) {
           return sendJson(res, 400, { error: 'Informe sessionName e chatId.' });
         }
+        if (!canUserAccessSession(currentUser, String(body.sessionName))) {
+          recordSecurityEvent({
+            action: 'security_access_denied',
+            req,
+            user: currentUser,
+            detail: `Tentativa de abrir contato fora do condomínio: ${String(body.sessionName)}`,
+            throttleKey: `copen:${currentUser.id}:${String(body.sessionName)}`,
+          });
+          return sendJson(res, 403, { error: 'Este contato não pertence ao seu condomínio.' });
+        }
         const ticket = db.ensureTicketForContact({
           sessionName: String(body.sessionName),
           chatId: String(body.chatId),
-          name: String(body.name || ''),
-          phone: String(body.phone || ''),
+          name: String(body.name || '').slice(0, 120),
+          phone: String(body.phone || '').slice(0, 40),
         });
         if (!ticket) return sendJson(res, 400, { error: 'Não foi possível abrir o contato.' });
         broadcast('ticket-update', ticket);
@@ -999,6 +1359,7 @@ const server = http.createServer(async (req, res) => {
           status: url.searchParams.get('status') || 'all',
           sessionName: url.searchParams.get('session') || 'all',
           condoId: url.searchParams.get('condoId') || null,
+          scopeCondoId,
           priority: url.searchParams.get('priority') || 'all',
           search: url.searchParams.get('search') || '',
         });
@@ -1011,10 +1372,24 @@ const server = http.createServer(async (req, res) => {
         const sub = ticketMatch[2] || '';
         const ticket = db.getTicketById(ticketId);
         if (!ticket) return sendJson(res, 404, { error: 'Chamado não encontrado.' });
+        if (!canUserAccessTicket(currentUser, ticket)) {
+          recordSecurityEvent({
+            action: 'security_access_denied',
+            req,
+            user: currentUser,
+            detail: `Tentativa de acessar chamado #${ticketId} fora do condomínio do operador.`,
+            throttleKey: `tk:${currentUser.id}:${ticketId}`,
+          });
+          return sendJson(res, 403, { error: 'Este chamado pertence a outro condomínio.' });
+        }
 
         if (req.method === 'PATCH' && !sub) {
-          const body = await readJsonBody(req);
-          const updated = db.updateTicket(ticketId, body);
+          const body = await readJsonBody(req, 32 * 1024);
+          const check = validators.sanitizeTicketPatch(body, { scopeCondoId });
+          if (!check.ok) {
+            return sendJson(res, check.forbidden ? 403 : 400, { error: check.error });
+          }
+          const updated = db.updateTicket(ticketId, check.patch);
           broadcast('ticket-update', updated);
           wpp.dispatchWebhooks('ticket_update', updated);
           return sendJson(res, 200, { ticket: updated });
@@ -1065,17 +1440,46 @@ const server = http.createServer(async (req, res) => {
 
         if (req.method === 'POST' && sub === 'send-file') {
           if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 30, key: 'send-file' })) return;
-          const body = await readJsonBody(req);
+          const body = await readJsonBody(req, 35 * 1024 * 1024);
           if (!body.base64 || !body.filename) return sendJson(res, 400, { error: 'Arquivo inválido.' });
-          await wpp.sendFile(ticket.session_name, ticket.chat_id, body.base64, body.filename, body.caption || '', currentUser);
+          const check = validators.validateUploadedFile({ base64: body.base64, filename: body.filename, isAudio: false });
+          if (!check.ok) {
+            if (['dangerous_ext', 'dangerous_mime', 'executable_mz', 'executable_elf', 'active_markup', 'magic_mismatch'].includes(check.reason)) {
+              recordSecurityEvent({
+                action: 'security_upload_blocked',
+                req,
+                user: currentUser,
+                detail: `Upload bloqueado (${check.reason}): "${String(body.filename).slice(0, 80)}"`,
+                alertSupervisor: true,
+                throttleKey: `upload:${currentUser.id}:${check.reason}`,
+              });
+            }
+            return sendJson(res, 400, { error: check.error });
+          }
+          await wpp.sendFile(ticket.session_name, ticket.chat_id, body.base64, check.filename, String(body.caption || '').slice(0, 2000), currentUser);
           return sendJson(res, 200, { ok: true });
         }
 
         if (req.method === 'POST' && sub === 'send-audio') {
           if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 30, key: 'send-audio' })) return;
-          const body = await readJsonBody(req);
+          const body = await readJsonBody(req, 18 * 1024 * 1024);
           if (!body.base64) return sendJson(res, 400, { error: 'Áudio inválido.' });
-          await wpp.sendPtt(ticket.session_name, ticket.chat_id, body.base64, body.filename || 'audio.ogg', currentUser);
+          const audioName = body.filename || 'audio.ogg';
+          const check = validators.validateUploadedFile({ base64: body.base64, filename: audioName, isAudio: true });
+          if (!check.ok) {
+            if (['dangerous_ext', 'dangerous_mime', 'executable_mz', 'executable_elf', 'active_markup'].includes(check.reason)) {
+              recordSecurityEvent({
+                action: 'security_upload_blocked',
+                req,
+                user: currentUser,
+                detail: `Upload de áudio bloqueado (${check.reason}): "${String(audioName).slice(0, 80)}"`,
+                alertSupervisor: true,
+                throttleKey: `upload-a:${currentUser.id}:${check.reason}`,
+              });
+            }
+            return sendJson(res, 400, { error: check.error });
+          }
+          await wpp.sendPtt(ticket.session_name, ticket.chat_id, body.base64, check.filename, currentUser);
           return sendJson(res, 200, { ok: true });
         }
 
@@ -1101,15 +1505,22 @@ const server = http.createServer(async (req, res) => {
           const resolvedTargets = new Map();
           for (const tid of targetIds) {
             const target = db.getTicketById(tid);
-            if (target) resolvedTargets.set(target.id, target);
+            if (!target) continue;
+            if (!canUserAccessTicket(currentUser, target)) {
+              return sendJson(res, 403, { error: 'Destino de encaminhamento fora do seu condomínio.' });
+            }
+            resolvedTargets.set(target.id, target);
           }
           for (const c of targetContacts) {
             if (!c?.sessionName || !c?.chatId) continue;
+            if (!canUserAccessSession(currentUser, String(c.sessionName))) {
+              return sendJson(res, 403, { error: 'Contato de destino fora do seu condomínio.' });
+            }
             const target = db.ensureTicketForContact({
               sessionName: String(c.sessionName),
               chatId: String(c.chatId),
-              name: String(c.name || ''),
-              phone: String(c.phone || ''),
+              name: String(c.name || '').slice(0, 120),
+              phone: String(c.phone || '').slice(0, 40),
             });
             if (target) {
               resolvedTargets.set(target.id, target);
@@ -1159,9 +1570,10 @@ const server = http.createServer(async (req, res) => {
         }
 
         if (req.method === 'POST' && sub === 'notes') {
-          const body = await readJsonBody(req);
-          if (!body.content) return sendJson(res, 400, { error: 'Nota vazia.' });
-          const note = db.createNote({ ticketId, userId: currentUser.id, content: body.content });
+          const body = await readJsonBody(req, 16 * 1024);
+          const content = String(body.content || '').trim().slice(0, 2000);
+          if (!content) return sendJson(res, 400, { error: 'Nota vazia.' });
+          const note = db.createNote({ ticketId, userId: currentUser.id, content });
           return sendJson(res, 201, { note });
         }
       }
@@ -1223,6 +1635,7 @@ const server = http.createServer(async (req, res) => {
             username: body.username !== undefined ? body.username : body.email,
             role: body.role,
             active: body.active,
+            condo_id: body.condo_id,
             permissions: body.permissions,
             password: body.password,
           });
@@ -1232,6 +1645,9 @@ const server = http.createServer(async (req, res) => {
           }
           if (updated.active !== existing.active) {
             changes.push(`status: ${updated.active ? 'Ativo' : 'Suspenso'}`);
+          }
+          if ((updated.condo_id ?? null) !== (existing.condo_id ?? null)) {
+            changes.push(`condomínio: ${updated.condo_name || 'Central completa'}`);
           }
           if (updated.name !== existing.name) changes.push(`nome: "${updated.name}"`);
           if (body.password) changes.push('senha redefinida');
@@ -1247,7 +1663,8 @@ const server = http.createServer(async (req, res) => {
             actor_role: currentUser.role,
             original_body: `Editou conta "${updated.name}" (${updated.email})${changes.length ? ': ' + changes.join(' • ') : ''}`,
           });
-          notifyUserPermissionsChanged(updated);
+          if (body.password) revokeUserSse(updated.id);
+          else notifyUserPermissionsChanged(updated);
           return sendJson(res, 200, { user: updated });
         } catch (err) {
           return sendJson(res, 400, { error: safeErrorMessage(err) });
@@ -1279,15 +1696,28 @@ const server = http.createServer(async (req, res) => {
       // Condos & Tags
       if (req.method === 'POST' && pathname === '/api/condos') {
         if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas administradores.' });
-        const body = await readJsonBody(req);
-        if (!body.name) return sendJson(res, 400, { error: 'Informe o nome do condomínio/posto.' });
-        return sendJson(res, 201, { condo: db.createCondo(body) });
+        const body = await readJsonBody(req, 16 * 1024);
+        const name = String(body.name || '').trim().slice(0, 100);
+        if (!name) return sendJson(res, 400, { error: 'Informe o nome do condomínio/posto.' });
+        return sendJson(res, 201, {
+          condo: db.createCondo({
+            name,
+            address: String(body.address || '').trim().slice(0, 200),
+            color: validators.validateHexColor(body.color, '#3b82f6'),
+          }),
+        });
       }
       if (req.method === 'POST' && pathname === '/api/tags') {
         if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas administradores.' });
-        const body = await readJsonBody(req);
-        if (!body.name) return sendJson(res, 400, { error: 'Informe o nome da etiqueta.' });
-        return sendJson(res, 201, { tag: db.createTag(body) });
+        const body = await readJsonBody(req, 8 * 1024);
+        const name = String(body.name || '').trim().slice(0, 60);
+        if (!name) return sendJson(res, 400, { error: 'Informe o nome da etiqueta.' });
+        return sendJson(res, 201, {
+          tag: db.createTag({
+            name,
+            color: validators.validateHexColor(body.color, '#22c55e'),
+          }),
+        });
       }
 
       // Auto Rules (Mensagens Automáticas — exige can_manage_replies)
@@ -1301,11 +1731,10 @@ const server = http.createServer(async (req, res) => {
         if (!db.hasPermission(currentUser, 'can_manage_replies')) {
           return sendJson(res, 403, { error: 'Sem permissão para criar regras automáticas.' });
         }
-        const body = await readJsonBody(req);
-        if (!body.name || !body.reply_text) {
-          return sendJson(res, 400, { error: 'Informe o nome da regra e o texto da resposta automática.' });
-        }
-        return sendJson(res, 201, { autoRule: db.createAutoRule(body) });
+        const body = await readJsonBody(req, 32 * 1024);
+        const check = validators.sanitizeAutoRulePatch(body, { partial: false });
+        if (!check.ok) return sendJson(res, 400, { error: check.error });
+        return sendJson(res, 201, { autoRule: db.createAutoRule(check.patch) });
       }
       const ruleMatch = pathname.match(/^\/api\/auto-rules\/(\d+)$/);
       if (ruleMatch) {
@@ -1314,8 +1743,10 @@ const server = http.createServer(async (req, res) => {
         }
         const id = Number(ruleMatch[1]);
         if (req.method === 'PATCH') {
-          const body = await readJsonBody(req);
-          return sendJson(res, 200, { autoRule: db.updateAutoRule(id, body) });
+          const body = await readJsonBody(req, 32 * 1024);
+          const check = validators.sanitizeAutoRulePatch(body, { partial: true });
+          if (!check.ok) return sendJson(res, 400, { error: check.error });
+          return sendJson(res, 200, { autoRule: db.updateAutoRule(id, check.patch) });
         }
         if (req.method === 'DELETE') {
           db.deleteAutoRule(id);
@@ -1331,9 +1762,12 @@ const server = http.createServer(async (req, res) => {
         if (!db.hasPermission(currentUser, 'can_manage_replies')) {
           return sendJson(res, 403, { error: 'Sem permissão para criar respostas rápidas.' });
         }
-        const body = await readJsonBody(req);
-        if (!body.shortcut || !body.content) return sendJson(res, 400, { error: 'Informe atalho e texto.' });
-        return sendJson(res, 201, { quickReply: db.createQuickReply({ ...body, title: body.title || body.shortcut }) });
+        const body = await readJsonBody(req, 32 * 1024);
+        const shortcut = String(body.shortcut || '').trim().slice(0, 40);
+        const content = String(body.content || '').trim().slice(0, 4000);
+        if (!shortcut || !content) return sendJson(res, 400, { error: 'Informe atalho e texto.' });
+        const title = String(body.title || shortcut).trim().slice(0, 80);
+        return sendJson(res, 201, { quickReply: db.createQuickReply({ shortcut, title, content }) });
       }
       const qrDel = pathname.match(/^\/api\/quick-replies\/(\d+)$/);
       if (req.method === 'DELETE' && qrDel) {
@@ -1365,10 +1799,11 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'GET' && pathname === '/api/pins') {
         const status = url.searchParams.get('status') || 'open';
         const limit = Number(url.searchParams.get('limit') || 100);
-        return sendJson(res, 200, { pins: db.listPinnedNotes({ status, limit }) });
+        return sendJson(res, 200, { pins: db.listPinnedNotes({ status, limit, scopeCondoId }) });
       }
 
       if (req.method === 'POST' && pathname === '/api/pins') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 40, key: `pins:${currentUser.id}` })) return;
         const body = await readJsonBody(req, 64 * 1024);
         const primaryTicketId = body.ticketId ? Number(body.ticketId) : null;
         const appendToPinId = body.appendToPinId ? Number(body.appendToPinId) : null;
@@ -1413,6 +1848,9 @@ const server = http.createServer(async (req, res) => {
         for (const tid of selectedTicketIds) {
           const tk = db.getTicketById(tid);
           if (!tk) continue;
+          if (!canUserAccessTicket(currentUser, tk)) {
+            return sendJson(res, 403, { error: 'Não é permitido fixar conversa de outro condomínio.' });
+          }
           const cfg = db.getSessionConfig(tk.session_name);
           resolvedTickets.push({
             ticket: tk,
@@ -1711,6 +2149,11 @@ const server = http.createServer(async (req, res) => {
         const subAction = pinActionMatch[2] || '';
         const existingPin = db.getPinnedNoteById(pinId);
         if (!existingPin) return sendJson(res, 404, { error: 'Balão de plantão não encontrado.' });
+        if (scopeCondoId !== null && (existingPin.ticket_id || existingPin.session_name)) {
+          const pinTk = existingPin.ticket_id ? db.getTicketById(existingPin.ticket_id) : null;
+          const allowed = pinTk ? canUserAccessTicket(currentUser, pinTk) : canUserAccessSession(currentUser, existingPin.session_name);
+          if (!allowed) return sendJson(res, 403, { error: 'Balão fora do escopo do seu condomínio.' });
+        }
 
         if (req.method === 'POST' && subAction === 'toggle-ticket') {
           if (!db.hasPermission(currentUser, 'can_resolve_pins')) {
@@ -1985,6 +2428,9 @@ const server = http.createServer(async (req, res) => {
         }
         if (!msg.media_url) return sendJson(res, 400, { error: 'O arquivo de áudio ainda não foi baixado. Sincronize a conversa e tente novamente.' });
         const tk = msg.ticket_id ? db.getTicketById(msg.ticket_id) : null;
+        if (tk && !canUserAccessTicket(currentUser, tk)) {
+          return sendJson(res, 403, { error: 'Este áudio pertence a outro condomínio.' });
+        }
         try {
           const result = await copilot.transcribeAudio({
             waId: msg.wa_id,
@@ -2010,6 +2456,9 @@ const server = http.createServer(async (req, res) => {
         }
         if (!msg.media_url) return sendJson(res, 400, { error: 'Arquivo de imagem ainda não disponível.' });
         const tk = msg.ticket_id ? db.getTicketById(msg.ticket_id) : null;
+        if (tk && !canUserAccessTicket(currentUser, tk)) {
+          return sendJson(res, 403, { error: 'Esta foto pertence a outro condomínio.' });
+        }
         try {
           const result = await copilot.readPhoto({
             waId: msg.wa_id,
@@ -2028,6 +2477,7 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req, 16 * 1024);
         const tk = db.getTicketById(Number(body.ticketId || 0));
         if (!tk) return sendJson(res, 404, { error: 'Conversa não encontrada.' });
+        if (!canUserAccessTicket(currentUser, tk)) return sendJson(res, 403, { error: 'Conversa fora do seu condomínio.' });
         const msgs = db.listMessagesByTicket(tk.id, 30, false);
         try {
           const result = await copilot.suggestReply({
@@ -2063,6 +2513,7 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req, 16 * 1024);
         const tk = db.getTicketById(Number(body.ticketId || 0));
         if (!tk) return sendJson(res, 404, { error: 'Conversa não encontrada.' });
+        if (!canUserAccessTicket(currentUser, tk)) return sendJson(res, 403, { error: 'Conversa fora do seu condomínio.' });
         const msgs = db.listMessagesByTicket(tk.id, 40, false);
         try {
           const result = await copilot.summarizeChat({
@@ -2082,6 +2533,7 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req, 16 * 1024);
         const tk = db.getTicketById(Number(body.ticketId || 0));
         if (!tk) return sendJson(res, 404, { error: 'Conversa não encontrada.' });
+        if (!canUserAccessTicket(currentUser, tk)) return sendJson(res, 403, { error: 'Conversa fora do seu condomínio.' });
         const msgs = db.listMessagesByTicket(tk.id, 50, false);
         try {
           const result = await copilot.generateOccurrence({
@@ -2100,8 +2552,8 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'POST' && pathname === '/api/copilot/shift-summary') {
         if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 15, key: 'ai-shift' })) return;
         try {
-          const openPins = db.listPinnedNotes({ status: 'open', limit: 30 });
-          const unreadTickets = db.listTickets({ status: 'all' }).filter((t) => Number(t.unread_count || 0) > 0);
+          const openPins = db.listPinnedNotes({ status: 'open', limit: 30, scopeCondoId });
+          const unreadTickets = db.listTickets({ status: 'all', scopeCondoId }).filter((t) => Number(t.unread_count || 0) > 0);
           const result = await copilot.generateShiftSummary({
             openPins,
             unreadTickets,
@@ -2119,6 +2571,9 @@ const server = http.createServer(async (req, res) => {
         let activeContext = '';
         if (body.ticketId) {
           const tk = db.getTicketById(Number(body.ticketId));
+          if (tk && !canUserAccessTicket(currentUser, tk)) {
+            return sendJson(res, 403, { error: 'Conversa fora do seu condomínio.' });
+          }
           if (tk) {
             const msgs = db.listMessagesByTicket(tk.id, 15, false);
             activeContext = `Contato: ${tk.contact_name || tk.contact_phone}\n` +
@@ -2139,7 +2594,7 @@ const server = http.createServer(async (req, res) => {
 
       // Radar Inteligente de Antecipação (triagem sem resposta + rascunhos prontos)
       if (req.method === 'GET' && pathname === '/api/copilot/radar') {
-        return sendJson(res, 200, { items: db.listTicketRadars(300) });
+        return sendJson(res, 200, { items: db.listTicketRadars(300, { scopeCondoId }) });
       }
 
       if (req.method === 'POST' && pathname === '/api/copilot/radar/analyze') {
@@ -2147,6 +2602,9 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req, 8 * 1024);
         const ticketId = Number(body.ticketId || 0);
         if (!ticketId) return sendJson(res, 400, { error: 'Informe ticketId.' });
+        const targetTk = db.getTicketById(ticketId);
+        if (!targetTk) return sendJson(res, 404, { error: 'Conversa não encontrada.' });
+        if (!canUserAccessTicket(currentUser, targetTk)) return sendJson(res, 403, { error: 'Conversa fora do seu condomínio.' });
         try {
           const radar = await runTicketRadarAnalysis(ticketId, { manual: true });
           return sendJson(res, 200, { radar });
@@ -2159,6 +2617,8 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req, 8 * 1024);
         const ticketId = Number(body.ticketId || 0);
         if (!ticketId) return sendJson(res, 400, { error: 'Informe ticketId.' });
+        const targetTk = db.getTicketById(ticketId);
+        if (targetTk && !canUserAccessTicket(currentUser, targetTk)) return sendJson(res, 403, { error: 'Conversa fora do seu condomínio.' });
         cancelRadarTimer(ticketId);
         const radar = db.dismissTicketRadar(ticketId);
         if (radar) broadcast('radar-updated', { radar });
@@ -2177,7 +2637,7 @@ const server = http.createServer(async (req, res) => {
         const candidates = db.listUnansweredCandidateTickets({
           ignoreGroups: copilot.config.features.radarIgnoreGroups !== false,
           limit,
-        });
+        }).filter((tk) => canUserAccessTicket(currentUser, tk));
         const results = [];
         for (const tk of candidates) {
           try {
@@ -2188,8 +2648,32 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, {
           scanned: candidates.length,
           waitingCount: results.filter((x) => x.needs_reply).length,
-          items: db.listTicketRadars(300),
+          items: db.listTicketRadars(300, { scopeCondoId }),
         });
+      }
+
+      // Automatic / Manual SQLite Backups (Supervisor only)
+      if (req.method === 'GET' && pathname === '/api/backups') {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas supervisores podem visualizar backups.' });
+        return sendJson(res, 200, { backups: backupManager.listBackups(), status: backupManager.getStatus() });
+      }
+      if (req.method === 'POST' && pathname === '/api/backups/run') {
+        if (currentUser.role !== 'admin') return sendJson(res, 403, { error: 'Apenas supervisores podem executar backups.' });
+        if (!requireRateLimit(req, res, { windowMs: 5 * 60 * 1000, max: 5, key: 'backup-run' })) return;
+        try {
+          const backup = backupManager.runBackup('manual');
+          db.createAuditLog({
+            action: 'backup_manual',
+            actor_user_id: currentUser.id,
+            actor_name: currentUser.name,
+            actor_email: currentUser.email,
+            actor_role: currentUser.role,
+            original_body: `Backup manual criado: ${backup.filename} (${Math.round(backup.sizeBytes / 1024)} KB)`,
+          });
+          return sendJson(res, 200, { ok: true, backup, backups: backupManager.listBackups() });
+        } catch (err) {
+          return sendJson(res, 500, { error: safeErrorMessage(err) });
+        }
       }
 
       // System Auto-Update (GitHub Releases — igual ID Pulse)
@@ -2211,6 +2695,7 @@ const server = http.createServer(async (req, res) => {
         }
       }
       if (req.method === 'POST' && pathname === '/api/update/check') {
+        if (!requireRateLimit(req, res, { windowMs: 5 * 60 * 1000, max: 10, key: `upd-check:${currentUser.id}` })) return;
         const update = await updater.checkForUpdates();
         return sendJson(res, 200, { update });
       }
@@ -2250,7 +2735,10 @@ const server = http.createServer(async (req, res) => {
 
       // Voice Calls (WhatsApp full-duplex calls via CallLayer)
       if (req.method === 'GET' && pathname === '/api/calls') {
-        return sendJson(res, 200, { calls: wpp.listActiveCalls() });
+        const calls = scopeCondoId !== null
+          ? wpp.listActiveCalls().filter((c) => canUserAccessSession(currentUser, c.sessionName))
+          : wpp.listActiveCalls();
+        return sendJson(res, 200, { calls });
       }
       if (req.method === 'POST' && pathname === '/api/calls/start') {
         if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 20, key: 'call-start' })) return;
@@ -2260,8 +2748,11 @@ const server = http.createServer(async (req, res) => {
         if (body.ticketId) {
           const tk = db.getTicketById(Number(body.ticketId));
           if (!tk) return sendJson(res, 404, { error: 'Conversa não encontrada.' });
+          if (!canUserAccessTicket(currentUser, tk)) return sendJson(res, 403, { error: 'Conversa fora do seu condomínio.' });
           sessionName = tk.session_name;
           chatId = tk.chat_id;
+        } else if (sessionName && !canUserAccessSession(currentUser, sessionName)) {
+          return sendJson(res, 403, { error: 'Esta conta WhatsApp não pertence ao seu condomínio.' });
         }
         if (!sessionName || !chatId) {
           return sendJson(res, 400, { error: 'Informe ticketId ou sessionName + chatId.' });
@@ -2270,30 +2761,38 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { call });
       }
       if (req.method === 'POST' && pathname === '/api/calls/accept') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 30, key: `call-act:${currentUser.id}` })) return;
         const body = await readJsonBody(req, 8 * 1024);
         const sessionName = String(body.sessionName || '').trim();
         if (!sessionName) return sendJson(res, 400, { error: 'Informe sessionName.' });
+        if (!canUserAccessSession(currentUser, sessionName)) return sendJson(res, 403, { error: 'Esta conta WhatsApp não pertence ao seu condomínio.' });
         const call = await wpp.acceptVoiceCall(sessionName, body.callId ? String(body.callId) : undefined);
         return sendJson(res, 200, { call });
       }
       if (req.method === 'POST' && pathname === '/api/calls/reject') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 30, key: `call-act:${currentUser.id}` })) return;
         const body = await readJsonBody(req, 8 * 1024);
         const sessionName = String(body.sessionName || '').trim();
         if (!sessionName) return sendJson(res, 400, { error: 'Informe sessionName.' });
+        if (!canUserAccessSession(currentUser, sessionName)) return sendJson(res, 403, { error: 'Esta conta WhatsApp não pertence ao seu condomínio.' });
         const call = await wpp.rejectVoiceCall(sessionName, body.callId ? String(body.callId) : undefined);
         return sendJson(res, 200, { ok: true, call });
       }
       if (req.method === 'POST' && pathname === '/api/calls/end') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 30, key: `call-act:${currentUser.id}` })) return;
         const body = await readJsonBody(req, 8 * 1024);
         const sessionName = String(body.sessionName || '').trim();
         if (!sessionName) return sendJson(res, 400, { error: 'Informe sessionName.' });
+        if (!canUserAccessSession(currentUser, sessionName)) return sendJson(res, 403, { error: 'Esta conta WhatsApp não pertence ao seu condomínio.' });
         const call = await wpp.endVoiceCall(sessionName, body.callId ? String(body.callId) : undefined);
         return sendJson(res, 200, { ok: true, call });
       }
       if (req.method === 'POST' && pathname === '/api/calls/mute') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 30, key: `call-act:${currentUser.id}` })) return;
         const body = await readJsonBody(req, 8 * 1024);
         const sessionName = String(body.sessionName || '').trim();
         if (!sessionName) return sendJson(res, 400, { error: 'Informe sessionName.' });
+        if (!canUserAccessSession(currentUser, sessionName)) return sendJson(res, 403, { error: 'Esta conta WhatsApp não pertence ao seu condomínio.' });
         const call = await wpp.setVoiceCallMute(sessionName, Boolean(body.muted), body.callId ? String(body.callId) : undefined);
         return sendJson(res, 200, { call });
       }
@@ -2342,6 +2841,21 @@ server.on('upgrade', (req, socket, head) => {
       socket.destroy();
       return;
     }
+    if (req.headers.origin) {
+      const originCheck = isOriginAllowed(req, req.headers.origin);
+      if (!originCheck.allowed) {
+        recordSecurityEvent({
+          action: 'security_origin_blocked',
+          req,
+          detail: `WebSocket /ws/call bloqueado de origem não autorizada: ${String(req.headers.origin).slice(0, 120)}`,
+          alertSupervisor: true,
+          throttleKey: `ws-origin:${getRequestIp(req)}`,
+        });
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+    }
     const user = getAuthUser(req, { allowQueryToken: true, allowCookie: true });
     if (!user) {
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
@@ -2349,6 +2863,11 @@ server.on('upgrade', (req, socket, head) => {
       return;
     }
     const sessionName = String(url.searchParams.get('session') || '').trim();
+    if (!canUserAccessSession(user, sessionName)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
     const sess = wpp.sessions.get(sessionName);
     if (!sessionName || !sess || !sess.client) {
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
@@ -2384,10 +2903,12 @@ server.listen(PORT, HOST, () => {
   }
   wpp.startWatchdog();
   updater.startBackgroundChecks();
+  backupManager.start();
   wpp.autoStartSaved().catch((err) => console.error('Falha ao reconectar celulares salvos:', err?.message));
 });
 
 async function shutdown() {
+  backupManager.stop();
   await wpp.closeAll();
   process.exit(0);
 }

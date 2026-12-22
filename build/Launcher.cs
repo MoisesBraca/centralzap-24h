@@ -16,8 +16,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("CentralZap 24h — Central Multi-WhatsApp para Portaria Remota")]
 [assembly: AssemblyCompany("Fox Protege")]
 [assembly: AssemblyProduct("CentralZap 24h")]
-[assembly: AssemblyVersion("1.4.1.0")]
-[assembly: AssemblyFileVersion("1.4.1.0")]
+[assembly: AssemblyVersion("1.4.2.0")]
+[assembly: AssemblyFileVersion("1.4.2.0")]
 
 namespace CentralZap24hLauncher
 {
@@ -378,6 +378,27 @@ namespace CentralZap24hLauncher
                 try
                 {
                     string logPath = Path.Combine(_dataDir, "server.log");
+                    try
+                    {
+                        var fi = new FileInfo(logPath);
+                        if (fi.Exists && fi.Length > 5 * 1024 * 1024)
+                        {
+                            for (int i = 2; i >= 1; i--)
+                            {
+                                string src = logPath + "." + i;
+                                string dst = logPath + "." + (i + 1);
+                                if (File.Exists(src))
+                                {
+                                    if (File.Exists(dst)) File.Delete(dst);
+                                    File.Move(src, dst);
+                                }
+                            }
+                            string firstBak = logPath + ".1";
+                            if (File.Exists(firstBak)) File.Delete(firstBak);
+                            File.Move(logPath, firstBak);
+                        }
+                    }
+                    catch { }
                     var fs = new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
                     _logWriter = new StreamWriter(fs) { AutoFlush = true };
                 }

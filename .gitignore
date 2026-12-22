@@ -6,6 +6,7 @@ tokens/
 *.sqlite-shm
 *.db
 .auth.secret
+.master.key
 update-config.json
 copilot-config.json
 server.log
