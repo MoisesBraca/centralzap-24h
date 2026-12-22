@@ -16,8 +16,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("CentralZap 24h — Central Multi-WhatsApp para Portaria Remota")]
 [assembly: AssemblyCompany("Fox Protege")]
 [assembly: AssemblyProduct("CentralZap 24h")]
-[assembly: AssemblyVersion("1.2.1.0")]
-[assembly: AssemblyFileVersion("1.2.1.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyFileVersion("1.3.0.0")]
 
 namespace CentralZap24hLauncher
 {
