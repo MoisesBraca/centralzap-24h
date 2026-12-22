@@ -1,4 +1,4 @@
-# CentralZap 24h — Fox Protege
+# CentralZap 24h
 
 Central desktop **Multi-WhatsApp para Portaria Remota 24h** (Windows 10 / 11), com atendimento simultâneo de várias contas WhatsApp, modo **2 contas lado a lado**, **balões de passagem de plantão** (com múltiplas conversas/mensagens), **controle de privilégios por operador**, **auditoria imutável de mensagens apagadas**, **instalador oficial NSIS** e **atualização automática via GitHub Releases**.
 
