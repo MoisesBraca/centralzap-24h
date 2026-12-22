@@ -534,6 +534,8 @@ for ($i = 0; $i -lt 24; $i++) {
 }
 if ($launcherPid -gt 0) { Stop-Process -Id $launcherPid -Force -ErrorAction SilentlyContinue }
 Stop-Process -Id $nodePid -Force -ErrorAction SilentlyContinue
+$tokensPrefix = (Join-Path $installDir 'data\tokens') + '\'
+Get-CimInstance Win32_Process -Filter "Name='chrome.exe' OR Name='msedge.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($tokensPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-Sleep -Milliseconds 800
 
 # 2. Run NSIS installer silently into exact existing install folder (data\\ is 100% preserved!)

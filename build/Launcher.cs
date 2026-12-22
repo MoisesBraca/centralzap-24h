@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -47,6 +47,7 @@ namespace CentralZap24hLauncher
             _exeDir = AppDomain.CurrentDomain.BaseDirectory;
             _dataDir = ResolveDataDir();
             _internalToken = GenerateInternalToken();
+            SystemEvents.SessionEnding += OnSessionEnding;
 
             bool createdNew;
             using (var mutex = new Mutex(true, MutexName, out createdNew))
@@ -346,6 +347,7 @@ namespace CentralZap24hLauncher
                     if (!_exiting && Interlocked.CompareExchange(ref _restarting, 0, 0) == 0)
                     {
                         ShowBalloon("CentralZap 24h", "O servidor parou inesperadamente. Reiniciando...", ToolTipIcon.Warning);
+                        KillOrphanTokenBrowsers();
                         Thread.Sleep(2500);
                         if (!_exiting) StartNodeServer();
                     }
@@ -404,37 +406,70 @@ namespace CentralZap24hLauncher
             });
         }
 
-        private static void StopNodeServer()
+        private static void OnSessionEnding(object sender, SessionEndingEventArgs e)
         {
-            if (_nodeProc == null) return;
+            _exiting = true;
+            StopNodeServer();
+        }
+
+        private static void KillOrphanTokenBrowsers()
+        {
             try
             {
-                if (!_nodeProc.HasExited)
+                if (string.IsNullOrEmpty(_dataDir)) return;
+                string tokensPrefix = Path.Combine(_dataDir, "tokens") + "\\";
+                string escaped = tokensPrefix.Replace("'", "''");
+                string ps = "$t='" + escaped + "'; Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' OR Name='msedge.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($t, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }";
+                var proc = Process.Start(new ProcessStartInfo
                 {
-                    // Graceful shutdown so WPPConnect closes Chrome sessions cleanly
-                    try
-                    {
-                        var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + _port + "/api/system/shutdown");
-                        req.Method = "POST";
-                        req.Headers["X-Internal-Token"] = _internalToken;
-                        req.Timeout = 2500;
-                        req.ContentLength = 0;
-                        using (var resp = req.GetResponse()) { }
-                    }
-                    catch { }
-
-                    if (!_nodeProc.WaitForExit(6000))
-                    {
-                        try { _nodeProc.Kill(); } catch { }
-                    }
+                    FileName = "powershell.exe",
+                    Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"" + ps.Replace("\"", "\\\"") + "\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                });
+                if (proc != null)
+                {
+                    proc.WaitForExit(5000);
+                    proc.Dispose();
                 }
             }
             catch { }
-            finally
+        }
+
+        private static void StopNodeServer()
+        {
+            if (_nodeProc != null)
             {
-                try { _nodeProc.Dispose(); } catch { }
-                _nodeProc = null;
+                try
+                {
+                    if (!_nodeProc.HasExited)
+                    {
+                        // Graceful shutdown so WPPConnect closes Chrome sessions cleanly
+                        try
+                        {
+                            var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + _port + "/api/system/shutdown");
+                            req.Method = "POST";
+                            req.Headers["X-Internal-Token"] = _internalToken;
+                            req.Timeout = 2500;
+                            req.ContentLength = 0;
+                            using (var resp = req.GetResponse()) { }
+                        }
+                        catch { }
+
+                        if (!_nodeProc.WaitForExit(8000))
+                        {
+                            try { _nodeProc.Kill(); } catch { }
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    try { _nodeProc.Dispose(); } catch { }
+                    _nodeProc = null;
+                }
             }
+            KillOrphanTokenBrowsers();
         }
 
         private static bool WaitForServer(int timeoutMs)
@@ -656,6 +691,7 @@ namespace CentralZap24hLauncher
         private static void Cleanup()
         {
             _exiting = true;
+            SystemEvents.SessionEnding -= OnSessionEnding;
             StopNodeServer();
             if (_tray != null)
             {

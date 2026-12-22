@@ -48,6 +48,21 @@ const AUTO_ELIGIBLE_TYPES = new Set(['chat', 'image', 'video', 'ptt', 'audio', '
 const BACKLOG_LIMIT_MS = 10 * 60 * 1000; // tolerate PC clock skew while still skipping old backlog after a restart
 const WATCHDOG_INTERVAL_MS = 45 * 1000;
 const MAX_RECONNECT_ATTEMPTS = 5;
+const PROFILE_LOCK_FILES = ['lockfile', 'SingletonLock', 'SingletonSocket', 'SingletonCookie', 'DevToolsActivePort'];
+
+function isRecoverableBrowserLaunchError(err) {
+  const msg = String(err?.message || err || '').toLowerCase();
+  if (!msg) return false;
+  return (
+    msg.includes('already running for') ||
+    msg.includes('failed to launch the browser process') ||
+    msg.includes('processsingleton') ||
+    msg.includes('userdatadir') ||
+    msg.includes('target closed') ||
+    msg.includes('ws endpoint') ||
+    msg.includes('browser has disconnected')
+  );
+}
 
 // ---------- helpers ----------
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -351,6 +366,7 @@ class WppManager {
     const state = this.sessions.get(name);
     if (!state || state.reconnecting || state.manualClose) return;
     state.reconnecting = true;
+    this.clearRetryTimer(state);
     const attempts = (state.reconnectAttempts || 0) + 1;
 
     if (attempts > MAX_RECONNECT_ATTEMPTS) {
@@ -360,13 +376,12 @@ class WppManager {
     }
 
     this.markHealth(state, 'reconnecting', `Reconectando (tentativa ${attempts} de ${MAX_RECONNECT_ATTEMPTS})...`);
-    try {
-      await state.client?.close();
-    } catch {}
-    state.client = null;
+    await this.closeClientSafely(state, 5000);
+    await this.cleanupSessionBrowserLock(path.join(TOKENS_DIR, name));
     state.status = 'closed';
     await sleep(delayMs || Math.min(60000, 5000 * attempts * attempts));
     state.reconnecting = false;
+    if (state.manualClose || this.sessions.get(name) !== state) return;
     await this.startSession(name, {}, { auto: true, attempts });
   }
 
@@ -1471,6 +1486,74 @@ class WppManager {
   }
 
   // ---------- sessions ----------
+  isPathInsideTokensDir(tokenPath) {
+    if (!tokenPath) return false;
+    const root = path.resolve(TOKENS_DIR);
+    const target = path.resolve(tokenPath);
+    if (process.platform === 'win32') {
+      return target.toLowerCase().startsWith((root + path.sep).toLowerCase());
+    }
+    return target.startsWith(root + path.sep);
+  }
+
+  clearRetryTimer(state) {
+    if (state?.retryTimer) {
+      clearTimeout(state.retryTimer);
+      state.retryTimer = null;
+    }
+  }
+
+  async closeClientSafely(state, timeoutMs = 5000) {
+    if (!state || !state.client) return;
+    const client = state.client;
+    state.client = null;
+    const browserProc = (() => {
+      try {
+        return client?.page?.browser?.()?.process?.() || null;
+      } catch {
+        return null;
+      }
+    })();
+    try {
+      await Promise.race([
+        Promise.resolve().then(() => client.close()).catch(() => {}),
+        sleep(timeoutMs),
+      ]);
+    } catch {}
+    if (browserProc && !browserProc.killed && browserProc.exitCode == null) {
+      try { browserProc.kill('SIGKILL'); } catch {}
+    }
+  }
+
+  removeStaleProfileLocks(tokenPath) {
+    if (!this.isPathInsideTokensDir(tokenPath) || !fs.existsSync(tokenPath)) return [];
+    const removed = [];
+    for (const file of PROFILE_LOCK_FILES) {
+      const full = path.join(tokenPath, file);
+      try {
+        if (fs.existsSync(full)) {
+          fs.rmSync(full, { force: true, maxRetries: 6, retryDelay: 200 });
+          if (!fs.existsSync(full)) removed.push(file);
+        }
+      } catch {}
+    }
+    return removed;
+  }
+
+  async cleanupSessionBrowserLock(tokenPath) {
+    if (!this.isPathInsideTokensDir(tokenPath)) return { killed: 0, removedLocks: [] };
+    const killed = await this.killLockedChromeForDir(tokenPath);
+    if (killed > 0) {
+      console.log(`[browser-cleanup] Encerrado(s) ${killed} processo(s) Chrome órfão(s) em ${tokenPath}`);
+      await sleep(300);
+    }
+    const removedLocks = this.removeStaleProfileLocks(tokenPath);
+    if (removedLocks.length > 0) {
+      console.log(`[browser-cleanup] Lock(s) antigo(s) removido(s) de ${tokenPath}: ${removedLocks.join(', ')}`);
+    }
+    return { killed, removedLocks };
+  }
+
   async startSession(rawName, options = {}, meta = {}) {
     const name = sanitizeName(rawName);
     if (!name) throw new Error('Informe um identificador válido para o celular/sessão.');
@@ -1479,6 +1562,7 @@ class WppManager {
     if (existing && existing.status !== 'closed' && existing.status !== 'error') {
       throw new Error(`O celular/sessão "${name}" já está ativo ou iniciando.`);
     }
+    if (existing) this.clearRetryTimer(existing);
 
     // Only persist what was explicitly provided (never wipe saved settings on reconnect).
     const patch = {};
@@ -1511,159 +1595,199 @@ class WppManager {
       reconnecting: false,
       manualClose: false,
       checking: false,
+      retryTimer: null,
     };
 
     this.sessions.set(name, state);
     this.broadcastSessions();
     this.startWatchdog();
 
+    this.launchSessionBrowser(state, { auto: Boolean(meta.auto), attempts }).catch(() => {});
+
+    return this.serializeSession(state);
+  }
+
+  async launchSessionBrowser(state, { auto = false, attempts = 0 } = {}) {
+    const name = state.name;
     const userDataDir = path.join(TOKENS_DIR, name);
 
-    wppconnect
-      .create({
-        session: name,
-        headless: state.headless,
-        useChrome: true,
-        logQR: false,
-        autoClose: 0,
-        disableWelcome: true,
-        updatesLog: false,
-        folderNameToken: TOKENS_DIR,
-        puppeteerOptions: {
-          userDataDir,
-          args: [
-            '--no-sandbox',
-            '--disable-setuid-sandbox',
-            '--disable-dev-shm-usage',
-            '--disable-gpu',
-            '--disable-extensions',
-            '--no-first-run',
-          ],
-        },
-        catchQR: (base64Qrimg, _asciiQR, qrAttempts) => {
-          state.qr = base64Qrimg;
-          state.qrAttempts = qrAttempts;
-          state.status = 'qr';
-          if (meta.auto) {
-            this.markHealth(state, 'offline', 'Sessão expirada: leia o QR Code novamente na aba Celulares');
-          } else {
-            this.markHealth(state, 'starting', 'Aguardando leitura do QR Code');
-          }
-          this.broadcastSessions();
-        },
-        statusFind: (statusSession) => {
-          state.status = statusSession;
-          if (['isLogged', 'inChat', 'qrReadSuccess'].includes(statusSession)) state.qr = null;
-          if (statusSession === 'browserClose' && !state.manualClose && !state.reconnecting) {
-            this.markHealth(state, 'offline', 'Navegador da sessão foi fechado');
-            setTimeout(() => this.reconnect(name).catch(() => {}), 3000);
-          }
-          if (['disconnectedMobile', 'qrReadFail', 'deleteToken'].includes(statusSession)) {
-            this.markHealth(state, 'offline', 'Celular desvinculado do WhatsApp Web (é preciso ler o QR Code)');
-          }
-          this.broadcastSessions();
-        },
-        onLoadingScreen: (percent, message) => {
-          state.loading = { percent, message };
-          this.broadcastSessions();
-        },
-      })
-      .then(async (client) => {
-        // If session was closed or deleted while Chrome was still starting up, close immediately and never resurrect it!
-        if (state.manualClose || this.sessions.get(name) !== state) {
-          await client.close().catch(() => {});
-          return;
-        }
-        state.client = client;
-        state.status = 'connected';
-        state.qr = null;
-        state.loading = null;
-        state.reconnectAttempts = 0;
-        state.failCount = 0;
-        state.deadCount = 0;
-        this.markHealth(state, 'ok');
-        db.upsertSessionConfig(name, { auto_start: true }); // reconnect this phone automatically on next boot
+    try {
+      let client = null;
+      for (let healAttempt = 0; healAttempt <= 2; healAttempt++) {
+        if (state.manualClose || this.sessions.get(name) !== state) return;
+        await this.cleanupSessionBrowserLock(userDataDir);
+        if (state.manualClose || this.sessions.get(name) !== state) return;
 
         try {
-          const device = await client.getHostDevice();
-          state.hostDevice = {
-            id: device?.id?._serialized || device?.wid?._serialized || '',
-            pushname: device?.pushname || '',
-            platform: device?.platform || '',
-          };
-        } catch {}
-        this.broadcastSessions();
-
-        const onMsg = (msg) => {
-          this.ingestMessage(state, msg, { isRealtime: true }).catch(() => {});
-        };
-        client.onAnyMessage(onMsg);
-        client.onMessage(onMsg);
-
-        client.onAck((ack) => {
-          const waId = typeof ack?.id === 'string' ? ack.id : ack?.id?._serialized;
-          if (!waId || typeof ack?.ack !== 'number') return;
-          const updated = db.updateMessageAck(waId, ack.ack);
-          if (updated) this.emit('ack', { wa_id: waId, ticket_id: updated.ticket_id, ack: updated.ack });
-        });
-
-        // Capture deletions made directly on the physical phone or by the contact ("Apagar para todos")
-        if (typeof client.onRevokedMessage === 'function') {
-          client.onRevokedMessage((ev) => this.handleRemoteRevoke(name, ev));
+          client = await wppconnect.create({
+            session: name,
+            headless: state.headless,
+            useChrome: true,
+            logQR: false,
+            autoClose: 0,
+            disableWelcome: true,
+            updatesLog: false,
+            folderNameToken: TOKENS_DIR,
+            puppeteerOptions: {
+              userDataDir,
+              args: [
+                '--no-sandbox',
+                '--disable-setuid-sandbox',
+                '--disable-dev-shm-usage',
+                '--disable-gpu',
+                '--disable-extensions',
+                '--no-first-run',
+                '--disable-background-mode',
+                '--no-default-browser-check',
+              ],
+            },
+            catchQR: (base64Qrimg, _asciiQR, qrAttempts) => {
+              state.qr = base64Qrimg;
+              state.qrAttempts = qrAttempts;
+              state.status = 'qr';
+              if (auto) {
+                this.markHealth(state, 'offline', 'Sessão expirada: leia o QR Code novamente na aba Celulares');
+              } else {
+                this.markHealth(state, 'starting', 'Aguardando leitura do QR Code');
+              }
+              this.broadcastSessions();
+            },
+            statusFind: (statusSession) => {
+              state.status = statusSession;
+              if (['isLogged', 'inChat', 'qrReadSuccess'].includes(statusSession)) state.qr = null;
+              if (statusSession === 'browserClose' && !state.manualClose && !state.reconnecting) {
+                this.markHealth(state, 'offline', 'Navegador da sessão foi fechado');
+                setTimeout(() => this.reconnect(name).catch(() => {}), 3000);
+              }
+              if (['disconnectedMobile', 'qrReadFail', 'deleteToken'].includes(statusSession)) {
+                this.markHealth(state, 'offline', 'Celular desvinculado do WhatsApp Web (é preciso ler o QR Code)');
+              }
+              this.broadcastSessions();
+            },
+            onLoadingScreen: (percent, message) => {
+              state.loading = { percent, message };
+              this.broadcastSessions();
+            },
+          });
+          break;
+        } catch (err) {
+          if (state.manualClose || this.sessions.get(name) !== state) {
+            await this.cleanupSessionBrowserLock(userDataDir).catch(() => {});
+            return;
+          }
+          if (isRecoverableBrowserLaunchError(err) && healAttempt < 2) {
+            console.warn(
+              `[self-heal] Sessão "${name}" falhou ao abrir navegador (${err?.message || err}). Limpando processos/locks órfãos e tentando novamente (${healAttempt + 1}/2)...`
+            );
+            state.healthMessage = 'Destravando navegador anterior e reconectando...';
+            this.broadcastSessions();
+            await this.cleanupSessionBrowserLock(userDataDir).catch(() => {});
+            await sleep(1500 * (healAttempt + 1));
+            continue;
+          }
+          throw err;
         }
+      }
 
-        // Contact is typing / recording audio / online (handles @lid <-> @c.us and group participants)
-        client.onPresenceChanged((ev) => this.handlePresenceEvent(name, ev));
+      if (!client) return;
 
-        // Connection health
-        client.onStateChange((st) => {
-          state.socketState = st;
-          if (st === 'CONNECTED') {
-            this.markHealth(state, 'ok');
-          } else if (st === 'CONFLICT' || st === 'UNLAUNCHED') {
-            if (typeof client.useHere === 'function') client.useHere().catch(() => {});
-            this.markHealth(state, 'offline', 'WhatsApp Web aberto em outro lugar (tentando retomar a sessão)');
-          } else if (st === 'UNPAIRED' || st === 'UNPAIRED_IDLE') {
-            this.markHealth(state, 'offline', 'Celular desvinculado do WhatsApp Web (é preciso ler o QR Code)');
-          } else if (['TIMEOUT', 'PROXYBLOCK', 'TOS_BLOCK', 'SMB_TOS_BLOCK', 'DEPRECATED_VERSION'].includes(st)) {
-            this.markHealth(state, 'offline', `WhatsApp informou problema na conta (${st})`);
-          }
-        });
-        client.onStreamChange((st) => {
-          if (st === 'DISCONNECTED') {
-            this.markHealth(state, 'reconnecting', 'Sem conexão com o WhatsApp (o celular está sem internet?)');
-          } else if (st === 'CONNECTED') {
-            this.markHealth(state, 'ok');
-          }
-        });
+      // If session was closed or deleted while Chrome was still starting up, close immediately and never resurrect it!
+      if (state.manualClose || this.sessions.get(name) !== state) {
+        await client.close().catch(() => {});
+        await this.cleanupSessionBrowserLock(userDataDir).catch(() => {});
+        return;
+      }
 
-        await this.syncInitialChats(name, client);
-      })
-      .catch((err) => {
-        state.status = 'error';
-        state.error = err?.message || String(err);
-        state.qr = null;
-        this.markHealth(state, 'offline', `Falha ao iniciar: ${state.error}`);
-        this.broadcastSessions();
-        if (meta.auto && !state.manualClose && attempts < MAX_RECONNECT_ATTEMPTS) {
-          setTimeout(() => {
-            this.startSession(name, {}, { auto: true, attempts: attempts + 1 }).catch(() => {});
-          }, Math.min(120000, 10000 * (attempts + 1)));
+      state.client = client;
+      state.status = 'connected';
+      state.qr = null;
+      state.loading = null;
+      state.reconnectAttempts = 0;
+      state.failCount = 0;
+      state.deadCount = 0;
+      this.markHealth(state, 'ok');
+      db.upsertSessionConfig(name, { auto_start: true }); // reconnect this phone automatically on next boot
+
+      try {
+        const device = await client.getHostDevice();
+        state.hostDevice = {
+          id: device?.id?._serialized || device?.wid?._serialized || '',
+          pushname: device?.pushname || '',
+          platform: device?.platform || '',
+        };
+      } catch {}
+      this.broadcastSessions();
+
+      const onMsg = (msg) => {
+        this.ingestMessage(state, msg, { isRealtime: true }).catch(() => {});
+      };
+      client.onAnyMessage(onMsg);
+      client.onMessage(onMsg);
+
+      client.onAck((ack) => {
+        const waId = typeof ack?.id === 'string' ? ack.id : ack?.id?._serialized;
+        if (!waId || typeof ack?.ack !== 'number') return;
+        const updated = db.updateMessageAck(waId, ack.ack);
+        if (updated) this.emit('ack', { wa_id: waId, ticket_id: updated.ticket_id, ack: updated.ack });
+      });
+
+      // Capture deletions made directly on the physical phone or by the contact ("Apagar para todos")
+      if (typeof client.onRevokedMessage === 'function') {
+        client.onRevokedMessage((ev) => this.handleRemoteRevoke(name, ev));
+      }
+
+      // Contact is typing / recording audio / online (handles @lid <-> @c.us and group participants)
+      client.onPresenceChanged((ev) => this.handlePresenceEvent(name, ev));
+
+      // Connection health
+      client.onStateChange((st) => {
+        state.socketState = st;
+        if (st === 'CONNECTED') {
+          this.markHealth(state, 'ok');
+        } else if (st === 'CONFLICT' || st === 'UNLAUNCHED') {
+          if (typeof client.useHere === 'function') client.useHere().catch(() => {});
+          this.markHealth(state, 'offline', 'WhatsApp Web aberto em outro lugar (tentando retomar a sessão)');
+        } else if (st === 'UNPAIRED' || st === 'UNPAIRED_IDLE') {
+          this.markHealth(state, 'offline', 'Celular desvinculado do WhatsApp Web (é preciso ler o QR Code)');
+        } else if (['TIMEOUT', 'PROXYBLOCK', 'TOS_BLOCK', 'SMB_TOS_BLOCK', 'DEPRECATED_VERSION'].includes(st)) {
+          this.markHealth(state, 'offline', `WhatsApp informou problema na conta (${st})`);
+        }
+      });
+      client.onStreamChange((st) => {
+        if (st === 'DISCONNECTED') {
+          this.markHealth(state, 'reconnecting', 'Sem conexão com o WhatsApp (o celular está sem internet?)');
+        } else if (st === 'CONNECTED') {
+          this.markHealth(state, 'ok');
         }
       });
 
-    return this.serializeSession(state);
+      await this.syncInitialChats(name, client);
+    } catch (err) {
+      await this.cleanupSessionBrowserLock(userDataDir).catch(() => {});
+      state.status = 'error';
+      state.error = err?.message || String(err);
+      state.qr = null;
+      this.markHealth(state, 'offline', `Falha ao iniciar: ${state.error}`);
+      this.broadcastSessions();
+      if (auto && !state.manualClose && this.sessions.get(name) === state && attempts < MAX_RECONNECT_ATTEMPTS) {
+        this.clearRetryTimer(state);
+        state.retryTimer = setTimeout(() => {
+          state.retryTimer = null;
+          if (state.manualClose || this.sessions.get(name) !== state) return;
+          this.startSession(name, {}, { auto: true, attempts: attempts + 1 }).catch(() => {});
+        }, Math.min(120000, 10000 * (attempts + 1)));
+      }
+    }
   }
 
   async closeSession(name) {
     const s = this.sessions.get(name);
     if (!s) return;
     s.manualClose = true;
+    this.clearRetryTimer(s);
     db.upsertSessionConfig(name, { auto_start: false });
-    if (s.client) {
-      await s.client.close().catch(() => {});
-      s.client = null;
-    }
+    await this.closeClientSafely(s, 5000);
+    await this.cleanupSessionBrowserLock(path.join(TOKENS_DIR, name));
     s.status = 'closed';
     s.health = 'closed';
     s.qr = null;
@@ -1674,10 +1798,11 @@ class WppManager {
     const s = this.sessions.get(name);
     if (!s || !s.client) throw new Error('Sessão não conectada.');
     s.manualClose = true;
+    this.clearRetryTimer(s);
     db.upsertSessionConfig(name, { auto_start: false });
     await s.client.logout().catch(() => {});
-    await s.client.close().catch(() => {});
-    s.client = null;
+    await this.closeClientSafely(s, 5000);
+    await this.cleanupSessionBrowserLock(path.join(TOKENS_DIR, name));
     s.status = 'closed';
     s.health = 'closed';
     s.qr = null;
@@ -1685,15 +1810,36 @@ class WppManager {
   }
 
   killLockedChromeForDir(tokenPath) {
-    if (process.platform !== 'win32' || !tokenPath) return Promise.resolve();
+    if (process.platform !== 'win32' || !this.isPathInsideTokensDir(tokenPath)) return Promise.resolve(0);
+    const resolved = path.resolve(tokenPath);
     return new Promise((resolve) => {
-      const escaped = String(tokenPath).replace(/'/g, "''");
-      const ps = `$t='${escaped}'; Get-CimInstance Win32_Process -Filter "Name='chrome.exe' OR Name='msedge.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($t, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`;
+      const escaped = resolved.replace(/'/g, "''");
+      const ps = [
+        `$t = '${escaped}'`,
+        `$pat = [regex]::Escape($t) + '(?=$|["''\\\\\\s/])'`,
+        `$procs = @(Get-CimInstance Win32_Process -Filter "Name='chrome.exe' OR Name='msedge.exe'" -ErrorAction SilentlyContinue)`,
+        `$matched = @($procs | Where-Object { $_.CommandLine -and [regex]::IsMatch($_.CommandLine, $pat, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase) } | Select-Object -ExpandProperty ProcessId)`,
+        `$parentSet = New-Object 'System.Collections.Generic.HashSet[int]'`,
+        `foreach ($id in $matched) { [void]$parentSet.Add([int]$id) }`,
+        `$children = @($procs | Where-Object { $parentSet.Contains([int]$_.ParentProcessId) } | Select-Object -ExpandProperty ProcessId)`,
+        `$targets = @($matched + $children | Sort-Object -Unique)`,
+        `foreach ($id in $targets) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }`,
+        `for ($i = 0; $i -lt 16; $i++) {`,
+        `  if ($targets.Count -eq 0) { break }`,
+        `  $alive = @(Get-Process -Id $targets -ErrorAction SilentlyContinue)`,
+        `  if ($alive.Count -eq 0) { break }`,
+        `  Start-Sleep -Milliseconds 150`,
+        `}`,
+        `Write-Output $targets.Count`,
+      ].join('; ');
       execFile(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps],
-        { timeout: 6000, windowsHide: true },
-        () => resolve()
+        { timeout: 9000, windowsHide: true },
+        (_err, stdout) => {
+          const count = Number(String(stdout || '').trim());
+          resolve(Number.isFinite(count) ? count : 0);
+        }
       );
     });
   }
@@ -1735,20 +1881,8 @@ class WppManager {
     const s = this.sessions.get(name);
     if (s) {
       s.manualClose = true;
-      const browserProc = (() => {
-        try {
-          return s.client?.page?.browser?.()?.process?.() || null;
-        } catch {
-          return null;
-        }
-      })();
-      if (s.client) {
-        await s.client.close().catch(() => {});
-        s.client = null;
-      }
-      if (browserProc && !browserProc.killed) {
-        try { browserProc.kill('SIGKILL'); } catch {}
-      }
+      this.clearRetryTimer(s);
+      await this.closeClientSafely(s, 4000);
       this.sessions.delete(name);
     }
 
@@ -1777,10 +1911,13 @@ class WppManager {
 
   async closeAll() {
     if (this.watchdogTimer) clearInterval(this.watchdogTimer);
-    for (const s of this.sessions.values()) {
+    const closing = Array.from(this.sessions.values()).map(async (s) => {
       s.manualClose = true; // do NOT touch auto_start: these phones come back on the next boot
-      if (s.client) await s.client.close().catch(() => {});
-    }
+      this.clearRetryTimer(s);
+      await this.closeClientSafely(s, 4000);
+      await this.cleanupSessionBrowserLock(path.join(TOKENS_DIR, s.name));
+    });
+    await Promise.allSettled(closing);
   }
 }
 
@@ -1790,5 +1927,5 @@ module.exports = {
   AVATARS_DIR,
   TOKENS_DIR,
   normalizeRecipient,
-  __test: { matchesKeywords, applyVars, typingDuration, isWithinHours, extractBodyText },
+  __test: { matchesKeywords, applyVars, typingDuration, isWithinHours, extractBodyText, isRecoverableBrowserLaunchError },
 };

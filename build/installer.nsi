@@ -71,7 +71,7 @@ Section "Instalar ${APP_NAME}" SecMain
 
   ; 1. Encerra qualquer instância em execução na pasta de destino antes de atualizar os arquivos
   DetailPrint "Verificando instâncias em execução do ${APP_NAME}..."
-  nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "$$d = (\"$INSTDIR\").TrimEnd(\"\\\"); Get-CimInstance Win32_Process | Where-Object { ($$_.Name -eq \"CentralZap24h.exe\" -and ($$_.ExecutablePath -like ($$d + \"*\") -or -not $$_.ExecutablePath)) -or ($$_.Name -eq \"node.exe\" -and $$_.CommandLine -like (\"*\" + $$d + \"*\")) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 700"'
+  nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "$$d = (\"$INSTDIR\").TrimEnd(\"\\\"); Get-CimInstance Win32_Process | Where-Object { ($$_.Name -eq \"CentralZap24h.exe\" -and ($$_.ExecutablePath -like ($$d + \"*\") -or -not $$_.ExecutablePath)) -or ($$_.Name -eq \"node.exe\" -and $$_.CommandLine -like (\"*\" + $$d + \"*\")) -or (($$_.Name -eq \"chrome.exe\" -or $$_.Name -eq \"msedge.exe\") -and $$_.CommandLine -and $$_.CommandLine.IndexOf(($$d + \"\data\tokens\\\"), [System.StringComparison]::OrdinalIgnoreCase) -ge 0) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 700"'
   Pop $0
   Pop $1
 
@@ -128,7 +128,7 @@ SectionEnd
 
 Section "Uninstall"
   DetailPrint "Encerrando ${APP_NAME}..."
-  nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "$$d = (\"$INSTDIR\").TrimEnd(\"\\\"); Get-CimInstance Win32_Process | Where-Object { ($$_.Name -eq \"CentralZap24h.exe\") -or ($$_.Name -eq \"node.exe\" -and $$_.CommandLine -like (\"*\" + $$d + \"*\")) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 700"'
+  nsExec::ExecToStack 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "$$d = (\"$INSTDIR\").TrimEnd(\"\\\"); Get-CimInstance Win32_Process | Where-Object { ($$_.Name -eq \"CentralZap24h.exe\") -or ($$_.Name -eq \"node.exe\" -and $$_.CommandLine -like (\"*\" + $$d + \"*\")) -or (($$_.Name -eq \"chrome.exe\" -or $$_.Name -eq \"msedge.exe\") -and $$_.CommandLine -and $$_.CommandLine.IndexOf(($$d + \"\data\tokens\\\"), [System.StringComparison]::OrdinalIgnoreCase) -ge 0) } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 700"'
   Pop $0
   Pop $1
 
