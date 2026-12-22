@@ -7426,18 +7426,29 @@
     callNextPlayTime = 0;
   }
 
+  function ensureCallPlayContext() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    if (!callPlayCtx || callPlayCtx.state === 'closed') {
+      try { callPlayCtx = new AC({ sampleRate: 16000 }); } catch { callPlayCtx = new AC(); }
+      callNextPlayTime = 0;
+    }
+    if (callPlayCtx.state === 'suspended') {
+      callPlayCtx.resume().catch(() => {});
+    }
+    return callPlayCtx;
+  }
+
   async function startCallAudioBridge(sessionName) {
     if (!sessionName) return;
-    if (callWs && callWsSession === sessionName && callWs.readyState <= 1) return;
+    if (callWs && callWsSession === sessionName && callWs.readyState <= 1) {
+      ensureCallPlayContext();
+      return;
+    }
     stopCallAudioBridge();
     callWsSession = sessionName;
 
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (AC) {
-      try { callPlayCtx = new AC({ sampleRate: 16000 }); } catch { callPlayCtx = new AC(); }
-      if (callPlayCtx.state === 'suspended') callPlayCtx.resume().catch(() => {});
-      callNextPlayTime = 0;
-    }
+    ensureCallPlayContext();
 
     const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${wsProto}//${location.host}/ws/call?session=${encodeURIComponent(sessionName)}`);
@@ -7445,17 +7456,19 @@
     callWs = ws;
 
     ws.onmessage = (ev) => {
-      if (!callPlayCtx || !(ev.data instanceof ArrayBuffer) || ev.data.byteLength < 2) return;
+      if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < 2) return;
+      const playCtx = ensureCallPlayContext();
+      if (!playCtx) return;
       const int16 = new Int16Array(ev.data);
       const float32 = new Float32Array(int16.length);
       for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768;
       try {
-        const audioBuf = callPlayCtx.createBuffer(1, float32.length, 16000);
+        const audioBuf = playCtx.createBuffer(1, float32.length, 16000);
         audioBuf.getChannelData(0).set(float32);
-        const src = callPlayCtx.createBufferSource();
+        const src = playCtx.createBufferSource();
         src.buffer = audioBuf;
-        src.connect(callPlayCtx.destination);
-        const now = callPlayCtx.currentTime;
+        src.connect(playCtx.destination);
+        const now = playCtx.currentTime;
         if (callNextPlayTime < now || callNextPlayTime - now > 0.35) {
           callNextPlayTime = now + 0.06;
         }
@@ -7478,7 +7491,8 @@
         return;
       }
       callCapStream = stream;
-      callCapCtx = new AC();
+      const CapAC = window.AudioContext || window.webkitAudioContext;
+      callCapCtx = new CapAC();
       if (callCapCtx.state === 'suspended') callCapCtx.resume().catch(() => {});
       callCapSrc = callCapCtx.createMediaStreamSource(stream);
       callCapNode = callCapCtx.createScriptProcessor(2048, 1, 1);
@@ -7488,6 +7502,7 @@
       callCapNode.onaudioprocess = (e) => {
         if (callWs !== ws || ws.readyState !== WebSocket.OPEN) return;
         const input = e.inputBuffer.getChannelData(0);
+        const isActiveNow = state.activeCall?.status === 'active';
         const now = performance.now();
         if (now - lastMeterAt >= 90) {
           lastMeterAt = now;
@@ -7495,9 +7510,9 @@
           for (let i = 0; i < input.length; i += 4) sumSq += input[i] * input[i];
           const rms = Math.sqrt(sumSq / Math.max(1, Math.floor(input.length / 4)));
           const bar = document.querySelector('#callWidget .call-mic-meter > i');
-          if (bar) bar.style.width = `${state.activeCall?.muted ? 0 : Math.min(100, Math.round(rms * 380))}%`;
+          if (bar) bar.style.width = `${!isActiveNow || state.activeCall?.muted ? 0 : Math.min(100, Math.round(rms * 380))}%`;
         }
-        if (state.activeCall?.muted) {
+        if (!isActiveNow || state.activeCall?.muted) {
           pending = [];
           return;
         }
@@ -7587,6 +7602,7 @@
     }
 
     $('btnCallAnswer')?.addEventListener('click', async () => {
+      ensureCallPlayContext();
       try {
         await api('/api/calls/accept', 'POST', { sessionName: call.sessionName, callId: call.callId });
       } catch (err) {
@@ -7625,7 +7641,7 @@
     renderCallWidget();
     if (call.status === 'ringing_in') {
       startCallRingtone();
-    } else if (call.status === 'active') {
+    } else if (call.status === 'calling' || call.status === 'ringing_out' || call.status === 'active') {
       stopCallRingtone();
       startCallAudioBridge(call.sessionName);
     } else {
@@ -7635,6 +7651,7 @@
 
   async function startVoiceCallForTicket(ticketId) {
     if (!ticketId) return;
+    ensureCallPlayContext();
     try {
       toast('Iniciando ligação...');
       await api('/api/calls/start', 'POST', { ticketId });

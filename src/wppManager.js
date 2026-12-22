@@ -220,6 +220,10 @@ class WppManager {
     this.avatarAttempted = new Map(); // `${session}:${chat}` -> timestamp
     this.activeCalls = new Map(); // sessionName -> active/ringing call state
     this.callPushing = new Set(); // sessionName currently pushing PCM frame to CDP
+    this.callAudioSinks = new Map(); // sessionName -> Set<fn(pcmBuf, sampleRate)>
+    this.callRemoteFrameLogged = new Set(); // sessionName logged once per call
+    this.recentMediaMeta = new Map(); // `${session}:${chat}:${type}` -> recent SD media metadata for HD dual-upload dedup
+    this.mergedHdWaIds = new Set(); // HD child waIds merged into their parent SD bubble
     this.watchdogTimer = null;
   }
 
@@ -545,16 +549,16 @@ class WppManager {
     }
   }
 
-  hydrateMediaAsync(client, message, waId, ticketId) {
+  hydrateMediaAsync(client, message, fileWaId, ticketId, targetWaId = fileWaId) {
     if (!client || !isMediaMessage(message)) return;
-    this.saveMediaFromMessage(client, message, waId)
+    this.saveMediaFromMessage(client, message, fileWaId)
       .then((mediaInfo) => {
         if (!mediaInfo?.media_url) return;
-        const updated = db.updateMessageMedia(waId, mediaInfo);
+        const updated = db.updateMessageMedia(targetWaId, mediaInfo);
         if (updated) {
           this.emit('message-media', {
             ticket_id: ticketId,
-            wa_id: waId,
+            wa_id: targetWaId,
             media_url: updated.media_url,
             media_mime: updated.media_mime,
             media_filename: updated.media_filename,
@@ -562,6 +566,105 @@ class WppManager {
         }
       })
       .catch(() => {});
+  }
+
+  extractParentWaId(msg) {
+    const raw =
+      msg?.parentMsgId ??
+      msg?.messageAssociation?.parentMessageKey ??
+      msg?.targetMsgId ??
+      null;
+    if (!raw) return '';
+    if (typeof raw === 'string') return raw;
+    if (raw._serialized) return String(raw._serialized);
+    return '';
+  }
+
+  extractMediaMeta(msg) {
+    return {
+      size: Number(msg?.size || 0),
+      width: Number(msg?.width || 0),
+      height: Number(msg?.height || 0),
+      duration: Number(msg?.duration || 0),
+      caption: String(msg?.caption || '').trim(),
+      senderKey: String(msg?.author || msg?.sender?.id?._serialized || msg?.sender?.id || msg?.from || ''),
+    };
+  }
+
+  findHdUpgradeParent(sessionName, chatId, message, ts) {
+    const type = message?.type;
+    if (type !== 'image' && type !== 'video') return null;
+
+    const fromMe = Boolean(message.fromMe);
+    const key = `${sessionName}:${chatId}:${type}`;
+    const now = Date.now();
+    const list = (this.recentMediaMeta.get(key) || []).filter((e) => now - e.recordedAt < 90000);
+    if (list.length) this.recentMediaMeta.set(key, list);
+    else this.recentMediaMeta.delete(key);
+
+    // Layer 1: WhatsApp protocol parent / association metadata
+    const parentWaId = this.extractParentWaId(message);
+    if (parentWaId) {
+      const parentRow = db.getMessageByWaId(parentWaId);
+      if (parentRow && parentRow.type === type) {
+        return { waId: parentRow.wa_id, ticketId: parentRow.ticket_id };
+      }
+    }
+    const assoc = String(message?.associationType || message?.messageAssociation?.associationType || '').toUpperCase();
+    if (assoc && /HD|HIGH_QUALITY|PAIRED|DUAL/i.test(assoc) && !assoc.includes('ALBUM')) {
+      for (let i = list.length - 1; i >= 0; i--) {
+        if (list[i].fromMe === fromMe) {
+          return { waId: list[i].waId, ticketId: list[i].ticketId };
+        }
+      }
+    }
+
+    // Layer 2: SD -> HD signature fallback (zero false positives on albums)
+    const meta = this.extractMediaMeta(message);
+    for (let i = list.length - 1; i >= 0; i--) {
+      const prev = list[i];
+      if (prev.fromMe !== fromMe) continue;
+      if (meta.senderKey && prev.senderKey && meta.senderKey !== prev.senderKey) continue;
+      const dt = ts - prev.ts;
+      if (dt < -5000 || dt > 60000) continue;
+      if (meta.caption && meta.caption !== prev.caption) continue;
+
+      if (type === 'video') {
+        if (
+          meta.duration > 0 &&
+          prev.duration > 0 &&
+          Math.abs(meta.duration - prev.duration) <= 1 &&
+          prev.size > 0 &&
+          meta.size > prev.size * 1.25
+        ) {
+          return { waId: prev.waId, ticketId: prev.ticketId };
+        }
+      } else if (type === 'image') {
+        if (
+          prev.size > 0 &&
+          meta.size > prev.size * 1.5 &&
+          meta.width > 0 &&
+          meta.height > 0 &&
+          prev.width > 0 &&
+          prev.height > 0 &&
+          (meta.width > prev.width * 1.25 || meta.height > prev.height * 1.25) &&
+          Math.abs(meta.width / meta.height - prev.width / prev.height) < 0.08
+        ) {
+          return { waId: prev.waId, ticketId: prev.ticketId };
+        }
+      }
+    }
+    return null;
+  }
+
+  rememberMediaMeta(sessionName, chatId, type, entry) {
+    if (type !== 'image' && type !== 'video') return;
+    const key = `${sessionName}:${chatId}:${type}`;
+    const now = Date.now();
+    const list = (this.recentMediaMeta.get(key) || []).filter((e) => now - e.recordedAt < 90000);
+    list.push({ ...entry, recordedAt: now });
+    if (list.length > 8) list.splice(0, list.length - 8);
+    this.recentMediaMeta.set(key, list);
   }
 
   // ---------- human-like sending ----------
@@ -1292,6 +1395,7 @@ class WppManager {
     if (isGroup && (cfg ? cfg.ignore_groups : 1)) return null;
 
     const waId = extractWaId(message);
+    if (this.mergedHdWaIds.has(waId)) return null;
     if (isRealtime) {
       const key = `${sessionName}:${waId}`;
       if (this.seenWaIds.has(key)) return null;
@@ -1309,6 +1413,19 @@ class WppManager {
 
     const body = extractBodyText(message);
     const ts = message.timestamp ? message.timestamp * 1000 : Date.now();
+
+    // Merge WhatsApp HD dual-upload child image/video into its original SD bubble instead of duplicating
+    if (message.type === 'image' || message.type === 'video') {
+      const hdParent = this.findHdUpgradeParent(sessionName, chatId, message, ts);
+      if (hdParent) {
+        this.mergedHdWaIds.add(waId);
+        if (this.mergedHdWaIds.size > 3000) this.mergedHdWaIds.delete(this.mergedHdWaIds.values().next().value);
+        if (client) {
+          this.hydrateMediaAsync(client, message, waId, hdParent.ticketId, hdParent.waId);
+        }
+        return null;
+      }
+    }
 
     const { ticket } = db.upsertTicketFromChat({
       sessionName,
@@ -1377,6 +1494,16 @@ class WppManager {
 
     if (panelSender && !saved.sent_by_user_id) {
       saved = db.setMessageSender(waId, panelSender) || saved;
+    }
+
+    if (message.type === 'image' || message.type === 'video') {
+      this.rememberMediaMeta(sessionName, chatId, message.type, {
+        waId,
+        ticketId: ticket.id,
+        fromMe,
+        ts,
+        ...this.extractMediaMeta(message),
+      });
     }
 
     const formattedMsg = { ...saved, from_me: Boolean(saved.from_me), deleted: Boolean(saved.deleted) };
@@ -2039,8 +2166,33 @@ class WppManager {
         const existing = this.activeCalls.get(sessionName);
         const payload = this.buildCallPayload(sessionName, ev, 'ended', existing);
         this.activeCalls.delete(sessionName);
+        this.callRemoteFrameLogged.delete(sessionName);
         this.emit('call-event', payload);
       });
+    }
+    // Pre-arm remote audio capture BEFORE any call starts so WA-JS's AudioWorkletNode Proxy
+    // intercepts WhatsApp Web's playback worklet when the call begins.
+    if (typeof client.onCallAudioFrame === 'function') {
+      client.onCallAudioFrame(
+        (frame) => {
+          if (!frame?.samples) return;
+          const sinks = this.callAudioSinks.get(sessionName);
+          if (!sinks || sinks.size === 0) return;
+          try {
+            const pcm = Buffer.from(frame.samples, 'base64');
+            if (!pcm.length) return;
+            const sr = frame.sampleRate || 16000;
+            if (!this.callRemoteFrameLogged.has(sessionName)) {
+              this.callRemoteFrameLogged.add(sessionName);
+              console.log(`[call-audio] ${sessionName}: recebendo áudio remoto (${pcm.length} bytes @ ${sr}Hz)`);
+            }
+            for (const fn of sinks) {
+              try { fn(pcm, sr); } catch {}
+            }
+          } catch {}
+        },
+        { source: 'remote' }
+      );
     }
   }
 
@@ -2061,6 +2213,10 @@ class WppManager {
     if (this.activeCalls.has(sessionName)) {
       throw new Error('Já existe uma ligação ativa nesta conta.');
     }
+    this.callRemoteFrameLogged.delete(sessionName);
+    if (typeof client.setCallAudioCapture === 'function') {
+      await client.setCallAudioCapture(true).catch(() => {});
+    }
     const info = await client.call(chatId, { isVideo: false, audioInjection: true });
     const payload = this.buildCallPayload(
       sessionName,
@@ -2079,6 +2235,10 @@ class WppManager {
     }
     const existing = this.activeCalls.get(sessionName);
     const targetId = callId || existing?.callId || undefined;
+    this.callRemoteFrameLogged.delete(sessionName);
+    if (typeof client.setCallAudioCapture === 'function') {
+      await client.setCallAudioCapture(true).catch(() => {});
+    }
     await client.acceptCall(targetId, { video: false, audioInjection: true });
     const payload = this.buildCallPayload(sessionName, { id: targetId }, 'active', existing);
     this.activeCalls.set(sessionName, payload);
@@ -2095,6 +2255,7 @@ class WppManager {
     }
     const payload = this.buildCallPayload(sessionName, { id: targetId }, 'ended', existing);
     this.activeCalls.delete(sessionName);
+    this.callRemoteFrameLogged.delete(sessionName);
     this.emit('call-event', payload);
     return payload;
   }
@@ -2109,6 +2270,7 @@ class WppManager {
     }
     const payload = this.buildCallPayload(sessionName, { id: targetId }, 'ended', existing);
     this.activeCalls.delete(sessionName);
+    this.callRemoteFrameLogged.delete(sessionName);
     this.emit('call-event', payload);
     return payload;
   }
@@ -2129,21 +2291,21 @@ class WppManager {
   }
 
   attachCallAudioStream(sessionName, onRemotePcm) {
-    const s = this.sessions.get(sessionName);
-    if (!s?.client || typeof s.client.onCallAudioFrame !== 'function') {
-      return { dispose: () => {} };
+    if (typeof onRemotePcm !== 'function') return { dispose: () => {} };
+    let sinks = this.callAudioSinks.get(sessionName);
+    if (!sinks) {
+      sinks = new Set();
+      this.callAudioSinks.set(sessionName, sinks);
     }
-    const sub = s.client.onCallAudioFrame(
-      (frame) => {
-        if (!frame?.samples) return;
-        try {
-          const pcm = Buffer.from(frame.samples, 'base64');
-          if (pcm.length) onRemotePcm(pcm, frame.sampleRate || 16000);
-        } catch {}
+    sinks.add(onRemotePcm);
+    return {
+      dispose: () => {
+        const cur = this.callAudioSinks.get(sessionName);
+        if (!cur) return;
+        cur.delete(onRemotePcm);
+        if (cur.size === 0) this.callAudioSinks.delete(sessionName);
       },
-      { source: 'remote' }
-    );
-    return sub && typeof sub.dispose === 'function' ? sub : { dispose: () => {} };
+    };
   }
 
   async pushVoiceCallPcm(sessionName, pcmBuffer) {
@@ -2167,6 +2329,8 @@ class WppManager {
     if (!s) return;
     s.manualClose = true;
     this.activeCalls.delete(name);
+    this.callAudioSinks.delete(name);
+    this.callRemoteFrameLogged.delete(name);
     this.clearRetryTimer(s);
     db.upsertSessionConfig(name, { auto_start: false });
     await this.closeClientSafely(s, 5000);
@@ -2182,6 +2346,8 @@ class WppManager {
     if (!s || !s.client) throw new Error('Sessão não conectada.');
     s.manualClose = true;
     this.activeCalls.delete(name);
+    this.callAudioSinks.delete(name);
+    this.callRemoteFrameLogged.delete(name);
     this.clearRetryTimer(s);
     db.upsertSessionConfig(name, { auto_start: false });
     await s.client.logout().catch(() => {});
@@ -2263,6 +2429,8 @@ class WppManager {
 
     const tokenPath = path.join(TOKENS_DIR, name);
     this.activeCalls.delete(name);
+    this.callAudioSinks.delete(name);
+    this.callRemoteFrameLogged.delete(name);
     const s = this.sessions.get(name);
     if (s) {
       s.manualClose = true;
@@ -2297,6 +2465,8 @@ class WppManager {
   async closeAll() {
     if (this.watchdogTimer) clearInterval(this.watchdogTimer);
     this.activeCalls.clear();
+    this.callAudioSinks.clear();
+    this.callRemoteFrameLogged.clear();
     const closing = Array.from(this.sessions.values()).map(async (s) => {
       s.manualClose = true; // do NOT touch auto_start: these phones come back on the next boot
       this.clearRetryTimer(s);
