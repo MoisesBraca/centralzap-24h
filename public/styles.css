@@ -4438,3 +4438,86 @@ textarea { min-height: 82px; resize: vertical; }
 .bl-existing-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
 .bl-existing-kw { font-size: 11px; color: var(--wa-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
 
+.ctx-item.balloon-accent { color: #fde68a; }
+.ctx-item.balloon-accent:hover { background: rgba(245, 158, 11, 0.16); color: #fef3c7; }
+
+.balloon-overlay { z-index: 44; }
+.balloon-overlay-card {
+  width: min(560px, 94vw);
+  max-height: 76vh;
+  display: flex;
+  flex-direction: column;
+}
+.balloon-item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  padding-right: 2px;
+  margin-top: 8px;
+}
+.balloon-item-card {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-left: 3px solid var(--bl-color, #f59e0b);
+  border-radius: 10px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.balloon-item-card.is-resolved { opacity: 0.72; }
+.balloon-item-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.balloon-item-who {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12.6px;
+  font-weight: 700;
+  color: var(--wa-text);
+}
+.balloon-auto-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(34, 197, 94, 0.18);
+  border: 1px solid rgba(34, 197, 94, 0.4);
+  color: #86efac;
+}
+.balloon-item-body {
+  font-size: 12.8px;
+  line-height: 1.42;
+  color: var(--wa-text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: rgba(0, 0, 0, 0.2);
+  border-radius: 7px;
+  padding: 7px 9px;
+}
+.balloon-item-body .msg-media { margin-top: 6px; }
+.balloon-item-body .msg-media img { max-height: 170px; border-radius: 7px; }
+.balloon-item-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.bl-pick-cnt {
+  margin-left: auto;
+  font-size: 10.8px;
+  font-weight: 700;
+  color: var(--wa-muted);
+  background: rgba(255, 255, 255, 0.08);
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+

@@ -1,6 +1,6 @@
 {
     "name":  "centralzap-24h",
-    "version":  "1.4.4",
+    "version":  "1.4.5",
     "private":  true,
     "description":  "CentralZap 24h — Central Multi-WhatsApp para Portaria Remota",
     "main":  "src/server.js",

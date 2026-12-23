@@ -368,6 +368,7 @@ function formatAuditActionLabel(action) {
     backup_manual: 'Backup manual do banco de dados',
     balloon_create: 'Criou balão de fila',
     balloon_delete: 'Removeu balão de fila',
+    balloon_add_msg: 'Enviou mensagem para balão',
   };
   return map[action] || action || 'Evento';
 }
@@ -450,7 +451,9 @@ function broadcast(eventName, payload) {
       if (entry.condoId && !eventAllowedForCondoScope(eventName, payload, entry.condoId)) continue;
 
       let outPayload = payload;
-      if (entry.condoId && eventName === 'sessions' && payload) {
+      if (eventName === 'balloons-updated') {
+        outPayload = { balloons: db.listChatBalloons({ scopeCondoId: entry.condoId || null }) };
+      } else if (entry.condoId && eventName === 'sessions' && payload) {
         const allowName = (s) => {
           const name = typeof s === 'string' ? s : s?.name || s?.session_name || '';
           return name && Number(db.getSessionConfig(name)?.condo_id || 0) === Number(entry.condoId);
@@ -1162,7 +1165,7 @@ const server = http.createServer(async (req, res) => {
           users: isAdmin ? db.listUsers() : [],
           condos: db.listCondos(),
           tags: db.listTags(),
-          chatBalloons: db.listChatBalloons(),
+          chatBalloons: db.listChatBalloons({ scopeCondoId }),
           boardStages: db.listBoardStages(),
           quickReplies: db.listQuickReplies(),
           autoRules: canReplies ? db.listAutoRules() : [],
@@ -1735,9 +1738,9 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      // Chat Balloons (Routing queues like "Correios")
+      // Chat Balloons (Message queues like "📦 Correios")
       if (req.method === 'GET' && pathname === '/api/balloons') {
-        return sendJson(res, 200, { balloons: db.listChatBalloons() });
+        return sendJson(res, 200, { balloons: db.listChatBalloons({ scopeCondoId }) });
       }
       if (req.method === 'POST' && pathname === '/api/balloons') {
         if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 30, key: `bl-create:${currentUser.id}` })) return;
@@ -1758,13 +1761,127 @@ const server = http.createServer(async (req, res) => {
             actor_role: currentUser.role,
             original_body: `Criou balão "${balloon.icon} ${balloon.name}"${balloon.keywords ? ` (palavras-chave: ${balloon.keywords})` : ''}`,
           });
-          const balloons = db.listChatBalloons();
-          broadcast('balloons-updated', { balloons });
-          return sendJson(res, 201, { balloon, balloons });
+          broadcast('balloons-updated', {});
+          return sendJson(res, 201, { balloon, balloons: db.listChatBalloons({ scopeCondoId }) });
         } catch (err) {
           return sendJson(res, 400, { error: safeErrorMessage(err) });
         }
       }
+
+      const balloonMessagesMatch = pathname.match(/^\/api\/balloons\/(\d+)\/(messages|items)$/);
+      if (balloonMessagesMatch) {
+        const bId = Number(balloonMessagesMatch[1]);
+        const subAct = balloonMessagesMatch[2];
+        const balloon = db.getChatBalloonById(bId);
+        if (!balloon) return sendJson(res, 404, { error: 'Balão não encontrado.' });
+
+        if (req.method === 'GET' && subAct === 'items') {
+          const status = url.searchParams.get('status') || 'open';
+          const items = db.listBalloonItems({ balloonId: bId, status, scopeCondoId });
+          return sendJson(res, 200, { balloon, items });
+        }
+
+        if (req.method === 'POST' && subAct === 'messages') {
+          if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 60, key: `bl-addmsg:${currentUser.id}` })) return;
+          const body = await readJsonBody(req, 32 * 1024);
+          const ticketId = Number(body.ticketId || 0);
+          const ticket = ticketId ? db.getTicketById(ticketId) : null;
+          if (!ticket) return sendJson(res, 404, { error: 'Conversa não encontrada.' });
+          if (!canUserAccessTicket(currentUser, ticket)) {
+            recordSecurityEvent({
+              action: 'security_access_denied',
+              req,
+              user: currentUser,
+              detail: `Tentativa de enviar mensagem do chamado #${ticketId} fora do condomínio para balão.`,
+              throttleKey: `bl-tk:${currentUser.id}:${ticketId}`,
+            });
+            return sendJson(res, 403, { error: 'Esta conversa pertence a outro condomínio.' });
+          }
+          const rawIds = Array.isArray(body.waIds)
+            ? body.waIds.map((x) => String(x || '').trim()).filter(Boolean)
+            : body.waId
+              ? [String(body.waId).trim()]
+              : [];
+          const uniqueIds = Array.from(new Set(rawIds)).slice(0, 50);
+          if (!uniqueIds.length) return sendJson(res, 400, { error: 'Selecione ao menos uma mensagem.' });
+
+          const msgs = [];
+          for (const wid of uniqueIds) {
+            const m = db.getMessageByWaId(wid);
+            if (!m || m.deleted) continue;
+            if (Number(m.ticket_id) !== Number(ticket.id)) continue;
+            msgs.push(m);
+          }
+          if (!msgs.length) return sendJson(res, 400, { error: 'Nenhuma mensagem válida encontrada para enviar ao balão.' });
+
+          const note = String(body.note || '').trim().slice(0, 500);
+          const result = db.addMessagesToBalloon({
+            balloonId: bId,
+            ticket,
+            messages: msgs,
+            note,
+            addedBy: 'manual',
+            actor: currentUser,
+          });
+          db.createAuditLog({
+            action: 'balloon_add_msg',
+            actor_user_id: currentUser.id,
+            actor_name: currentUser.name,
+            actor_email: currentUser.email,
+            actor_role: currentUser.role,
+            session_name: ticket.session_name,
+            ticket_id: ticket.id,
+            contact_name: ticket.contact_name || ticket.contact_phone,
+            original_body: `Direcionou ${msgs.length} mensagem(ns) para o balão "${balloon.icon} ${balloon.name}"`,
+          });
+          broadcast('balloons-updated', {});
+          return sendJson(res, 201, {
+            ok: true,
+            balloon,
+            addedCount: result.addedCount,
+            items: result.items,
+            balloons: db.listChatBalloons({ scopeCondoId }),
+          });
+        }
+      }
+
+      const balloonItemMatch = pathname.match(/^\/api\/balloon-items\/(\d+)(?:\/(resolve|reopen))?$/);
+      if (balloonItemMatch) {
+        const itemId = Number(balloonItemMatch[1]);
+        const subAct = balloonItemMatch[2] || '';
+        const item = db.getBalloonItemById(itemId);
+        if (!item) return sendJson(res, 404, { error: 'Mensagem no balão não encontrada.' });
+        if (scopeCondoId !== null) {
+          const itemTk = item.ticket_id ? db.getTicketById(item.ticket_id) : null;
+          const allowed = itemTk ? canUserAccessTicket(currentUser, itemTk) : canUserAccessSession(currentUser, item.session_name);
+          if (!allowed) return sendJson(res, 403, { error: 'Mensagem fora do escopo do seu condomínio.' });
+        }
+        if (req.method === 'POST' && subAct === 'resolve') {
+          if (!db.hasPermission(currentUser, 'can_resolve_pins')) {
+            return sendJson(res, 403, { error: 'Sem permissão para concluir itens do balão.' });
+          }
+          const updated = db.resolveBalloonItem(itemId, currentUser);
+          broadcast('balloons-updated', {});
+          return sendJson(res, 200, { item: updated, balloons: db.listChatBalloons({ scopeCondoId }) });
+        }
+        if (req.method === 'POST' && subAct === 'reopen') {
+          if (!db.hasPermission(currentUser, 'can_resolve_pins')) {
+            return sendJson(res, 403, { error: 'Sem permissão para reabrir itens do balão.' });
+          }
+          const updated = db.reopenBalloonItem(itemId);
+          broadcast('balloons-updated', {});
+          return sendJson(res, 200, { item: updated, balloons: db.listChatBalloons({ scopeCondoId }) });
+        }
+        if (req.method === 'DELETE' && !subAct) {
+          if (currentUser.role !== 'admin' && !db.hasPermission(currentUser, 'can_resolve_pins') && item.created_by_user_id !== currentUser.id) {
+            return sendJson(res, 403, { error: 'Sem permissão para remover esta mensagem do balão.' });
+          }
+          db.deleteBalloonItem(itemId);
+          broadcast('balloons-updated', {});
+          return sendJson(res, 200, { ok: true, balloons: db.listChatBalloons({ scopeCondoId }) });
+        }
+      }
+
       const balloonIdMatch = pathname.match(/^\/api\/balloons\/(\d+)$/);
       if (balloonIdMatch) {
         const bId = Number(balloonIdMatch[1]);
@@ -1780,9 +1897,8 @@ const server = http.createServer(async (req, res) => {
               auto_route: body.auto_route,
             });
             if (!balloon) return sendJson(res, 404, { error: 'Balão não encontrado.' });
-            const balloons = db.listChatBalloons();
-            broadcast('balloons-updated', { balloons });
-            return sendJson(res, 200, { balloon, balloons });
+            broadcast('balloons-updated', {});
+            return sendJson(res, 200, { balloon, balloons: db.listChatBalloons({ scopeCondoId }) });
           } catch (err) {
             return sendJson(res, 400, { error: safeErrorMessage(err) });
           }
@@ -1802,9 +1918,8 @@ const server = http.createServer(async (req, res) => {
             actor_role: currentUser.role,
             original_body: `Removeu balão "${existing.icon} ${existing.name}"`,
           });
-          const balloons = db.listChatBalloons();
-          broadcast('balloons-updated', { balloons });
-          return sendJson(res, 200, { ok: true, balloons });
+          broadcast('balloons-updated', {});
+          return sendJson(res, 200, { ok: true, balloons: db.listChatBalloons({ scopeCondoId }) });
         }
       }
 

@@ -139,6 +139,34 @@ db.exec(`
     PRIMARY KEY (ticket_id, balloon_id)
   );
 
+  CREATE TABLE IF NOT EXISTS balloon_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    balloon_id INTEGER NOT NULL REFERENCES chat_balloons(id) ON DELETE CASCADE,
+    ticket_id INTEGER REFERENCES tickets(id) ON DELETE SET NULL,
+    wa_id TEXT NOT NULL DEFAULT '',
+    session_name TEXT NOT NULL DEFAULT '',
+    session_label TEXT NOT NULL DEFAULT '',
+    contact_name TEXT NOT NULL DEFAULT '',
+    contact_phone TEXT NOT NULL DEFAULT '',
+    sender_name TEXT NOT NULL DEFAULT '',
+    from_me INTEGER NOT NULL DEFAULT 0,
+    message_type TEXT NOT NULL DEFAULT 'chat',
+    body TEXT NOT NULL DEFAULT '',
+    media_url TEXT,
+    media_mime TEXT,
+    media_filename TEXT,
+    note TEXT NOT NULL DEFAULT '',
+    msg_timestamp INTEGER NOT NULL DEFAULT 0,
+    added_by TEXT NOT NULL DEFAULT 'manual',
+    created_by_user_id INTEGER,
+    created_by_name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    resolved_by_name TEXT NOT NULL DEFAULT '',
+    resolved_at INTEGER,
+    created_at INTEGER NOT NULL
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_balloon_items_unique_wa ON balloon_items(balloon_id, wa_id) WHERE wa_id != '';
+
   CREATE TABLE IF NOT EXISTS notes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
@@ -1090,11 +1118,33 @@ function formatBalloonRow(row) {
   };
 }
 
-function listChatBalloons() {
-  return db
-    .prepare('SELECT * FROM chat_balloons ORDER BY position ASC, id ASC')
-    .all()
-    .map(formatBalloonRow);
+function listChatBalloons({ scopeCondoId = null } = {}) {
+  const rows = db.prepare('SELECT * FROM chat_balloons ORDER BY position ASC, id ASC').all();
+  const hasScope = Boolean(scopeCondoId && Number(scopeCondoId) > 0);
+  const cid = hasScope ? Number(scopeCondoId) : null;
+  const countStmt = hasScope
+    ? db.prepare(`
+        SELECT status, COUNT(*) AS c FROM balloon_items bi
+        WHERE bi.balloon_id = ?
+          AND (
+            EXISTS (SELECT 1 FROM tickets tk WHERE tk.id = bi.ticket_id AND tk.condo_id = ?)
+            OR EXISTS (SELECT 1 FROM session_configs sc WHERE sc.session_name = bi.session_name AND sc.condo_id = ?)
+          )
+        GROUP BY status
+      `)
+    : db.prepare('SELECT status, COUNT(*) AS c FROM balloon_items WHERE balloon_id = ? GROUP BY status');
+
+  return rows.map((r) => {
+    const base = formatBalloonRow(r);
+    const counts = hasScope ? countStmt.all(r.id, cid, cid) : countStmt.all(r.id);
+    let openCount = 0;
+    let resolvedCount = 0;
+    for (const c of counts) {
+      if (c.status === 'resolved') resolvedCount = Number(c.c || 0);
+      else if (c.status === 'open') openCount = Number(c.c || 0);
+    }
+    return { ...base, open_count: openCount, resolved_count: resolvedCount };
+  });
 }
 
 function getChatBalloonById(id) {
@@ -1183,23 +1233,177 @@ function setTicketBalloon(ticketId, balloonId, attach = true, addedBy = 'manual'
   return getTicketById(tid);
 }
 
-function autoRouteTicketToBalloons(ticketId, text) {
+function formatBalloonItemRow(r) {
+  if (!r) return null;
+  return {
+    id: r.id,
+    balloon_id: r.balloon_id,
+    ticket_id: r.ticket_id ?? null,
+    wa_id: r.wa_id || '',
+    session_name: r.session_name || '',
+    session_label: r.session_label || r.session_name || '',
+    contact_name: r.contact_name || '',
+    contact_phone: r.contact_phone || '',
+    sender_name: r.sender_name || '',
+    from_me: Boolean(r.from_me),
+    message_type: r.message_type || 'chat',
+    body: r.body || '',
+    media_url: r.media_url || null,
+    media_mime: r.media_mime || null,
+    media_filename: r.media_filename || null,
+    note: r.note || '',
+    msg_timestamp: Number(r.msg_timestamp || 0),
+    added_by: r.added_by || 'manual',
+    created_by_user_id: r.created_by_user_id ?? null,
+    created_by_name: r.created_by_name || '',
+    status: r.status || 'open',
+    resolved_by_name: r.resolved_by_name || '',
+    resolved_at: r.resolved_at ?? null,
+    created_at: Number(r.created_at || 0),
+  };
+}
+
+function getBalloonItemById(id) {
+  const row = db.prepare('SELECT * FROM balloon_items WHERE id = ?').get(Number(id));
+  return formatBalloonItemRow(row);
+}
+
+function addMessagesToBalloon({ balloonId, ticket, messages = [], note = '', addedBy = 'manual', actor = null } = {}) {
+  const bid = Number(balloonId);
+  const cfg = ticket?.session_name ? getSessionConfig(ticket.session_name) : null;
+  const sessionLabel = cfg?.label || ticket?.session_label || ticket?.session_name || '';
+  const cleanNote = String(note || '').trim().slice(0, 500);
+  const sorted = [...(messages || [])].filter(Boolean).sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0));
+  const now = Date.now();
+  const outItems = [];
+  let addedCount = 0;
+
+  for (const m of sorted) {
+    const waId = String(m.wa_id || '').trim();
+    const existing = waId
+      ? db.prepare('SELECT * FROM balloon_items WHERE balloon_id = ? AND wa_id = ?').get(bid, waId)
+      : null;
+
+    if (existing) {
+      db.prepare(
+        `UPDATE balloon_items
+         SET status = 'open',
+             note = CASE WHEN ? != '' THEN ? ELSE note END,
+             created_at = ?,
+             resolved_by_name = '',
+             resolved_at = NULL
+         WHERE id = ?`
+      ).run(cleanNote, cleanNote, now, existing.id);
+      outItems.push(getBalloonItemById(existing.id));
+    } else {
+      const info = db
+        .prepare(
+          `INSERT INTO balloon_items (
+            balloon_id, ticket_id, wa_id, session_name, session_label,
+            contact_name, contact_phone, sender_name, from_me,
+            message_type, body, media_url, media_mime, media_filename,
+            note, msg_timestamp, added_by, created_by_user_id, created_by_name,
+            status, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)`
+        )
+        .run(
+          bid,
+          ticket?.id ?? null,
+          waId,
+          ticket?.session_name || m.session_name || '',
+          sessionLabel,
+          ticket?.contact_name || ticket?.contact_phone || 'Contato',
+          ticket?.contact_phone || '',
+          m.sender_name || '',
+          m.from_me ? 1 : 0,
+          m.type || 'chat',
+          m.body || '',
+          m.media_url || null,
+          m.media_mime || null,
+          m.media_filename || null,
+          cleanNote,
+          Number(m.timestamp || 0),
+          addedBy === 'auto' ? 'auto' : 'manual',
+          actor?.id ?? null,
+          actor?.name || (addedBy === 'auto' ? 'Automático' : ''),
+          now
+        );
+      addedCount += 1;
+      outItems.push(getBalloonItemById(info.lastInsertRowid));
+    }
+  }
+  return { items: outItems, addedCount };
+}
+
+function listBalloonItems({ balloonId, status = 'open', limit = 200, scopeCondoId = null } = {}) {
+  const safeLimit = Math.min(400, Math.max(1, Number(limit || 200)));
+  const where = ['bi.balloon_id = ?'];
+  const params = [Number(balloonId)];
+  if (status === 'resolved') where.push("bi.status = 'resolved'");
+  else if (status !== 'all') where.push("bi.status = 'open'");
+  if (scopeCondoId && Number(scopeCondoId) > 0) {
+    const cid = Number(scopeCondoId);
+    where.push(`(
+      EXISTS (SELECT 1 FROM tickets tk WHERE tk.id = bi.ticket_id AND tk.condo_id = ?)
+      OR EXISTS (SELECT 1 FROM session_configs sc WHERE sc.session_name = bi.session_name AND sc.condo_id = ?)
+    )`);
+    params.push(cid, cid);
+  }
+  const orderSql = status === 'resolved' ? 'ORDER BY bi.resolved_at DESC, bi.id DESC' : 'ORDER BY bi.created_at DESC, bi.id DESC';
+  return db
+    .prepare(`SELECT bi.* FROM balloon_items bi WHERE ${where.join(' AND ')} ${orderSql} LIMIT ?`)
+    .all(...params, safeLimit)
+    .map(formatBalloonItemRow);
+}
+
+function resolveBalloonItem(id, actor = null) {
+  db.prepare(
+    "UPDATE balloon_items SET status = 'resolved', resolved_by_name = ?, resolved_at = ? WHERE id = ?"
+  ).run(actor?.name || 'Operador', Date.now(), Number(id));
+  return getBalloonItemById(id);
+}
+
+function reopenBalloonItem(id) {
+  db.prepare(
+    "UPDATE balloon_items SET status = 'open', resolved_by_name = '', resolved_at = NULL WHERE id = ?"
+  ).run(Number(id));
+  return getBalloonItemById(id);
+}
+
+function deleteBalloonItem(id) {
+  db.prepare('DELETE FROM balloon_items WHERE id = ?').run(Number(id));
+}
+
+function autoRouteTicketToBalloons(ticketId, text, savedMsg = null) {
   const norm = normalizeMatchText(text);
   if (!norm || norm.length < 2) return [];
-  const balloons = listChatBalloons();
+  const balloons = db.prepare('SELECT * FROM chat_balloons WHERE auto_route = 1').all().map(formatBalloonRow);
+  const ticket = getTicketById(Number(ticketId));
   const matched = [];
   for (const b of balloons) {
-    if (!b.auto_route || !b.keywords) continue;
+    if (!b.keywords) continue;
     const terms = String(b.keywords)
       .split(/[,;\n]+/)
       .map((t) => normalizeMatchText(t).trim())
       .filter((t) => t.length >= 2);
     if (!terms.length) continue;
     if (terms.some((term) => norm.includes(term))) {
-      const info = db
-        .prepare('INSERT OR IGNORE INTO ticket_balloons (ticket_id, balloon_id, added_by, added_at) VALUES (?, ?, ?, ?)')
-        .run(Number(ticketId), b.id, 'auto', Date.now());
-      if (Number(info?.changes || 0) > 0) matched.push(b);
+      db.prepare('INSERT OR IGNORE INTO ticket_balloons (ticket_id, balloon_id, added_by, added_at) VALUES (?, ?, ?, ?)').run(
+        Number(ticketId),
+        b.id,
+        'auto',
+        Date.now()
+      );
+      if (savedMsg && ticket) {
+        addMessagesToBalloon({
+          balloonId: b.id,
+          ticket,
+          messages: [savedMsg],
+          addedBy: 'auto',
+          actor: { id: null, name: 'Automático' },
+        });
+      }
+      matched.push(b);
     }
   }
   return matched;
@@ -2500,6 +2704,12 @@ module.exports = {
   deleteChatBalloon,
   setTicketBalloon,
   autoRouteTicketToBalloons,
+  addMessagesToBalloon,
+  listBalloonItems,
+  getBalloonItemById,
+  resolveBalloonItem,
+  reopenBalloonItem,
+  deleteBalloonItem,
   findTicketForPresence,
   upsertTicketFromChat,
   listTickets,

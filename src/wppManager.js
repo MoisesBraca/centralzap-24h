@@ -1511,12 +1511,16 @@ class WppManager {
     }
 
     const formattedMsg = { ...saved, from_me: Boolean(saved.from_me), deleted: Boolean(saved.deleted) };
+    let matchedBalloons = [];
     if (!fromMe && formattedMsg.body) {
       try {
-        db.autoRouteTicketToBalloons(ticket.id, formattedMsg.body);
+        matchedBalloons = db.autoRouteTicketToBalloons(ticket.id, formattedMsg.body, formattedMsg) || [];
       } catch {}
     }
     const freshTicket = db.getTicketById(ticket.id);
+    if (isRealtime && matchedBalloons.length > 0) {
+      try { this.emit('balloons-updated', { balloonIds: matchedBalloons.map((b) => b.id), ticketId: ticket.id }); } catch {}
+    }
 
     if (client && isMediaMessage(message) && !formattedMsg.media_url) {
       this.hydrateMediaAsync(client, message, waId, ticket.id);

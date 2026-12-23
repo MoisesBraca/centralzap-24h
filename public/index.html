@@ -273,6 +273,11 @@
         <div id="pinOverlayContent"></div>
       </div>
 
+      <!-- GAVETA FLUTUANTE DO BALÃO DE MENSAGENS (EX.: CORREIOS) -->
+      <div id="balloonOverlay" class="pin-overlay balloon-overlay hidden" role="dialog" aria-label="Mensagens direcionadas para o balão">
+        <div id="balloonOverlayContent"></div>
+      </div>
+
       <div id="alertBar" class="alert-bar hidden"></div>
 
       <!-- VIEW 1: CONVERSAS (UNIFICADA + 2 LADO A LADO) -->
@@ -289,9 +294,9 @@
 
         <!-- BALÕES DE DIRECIONAMENTO / FILAS (EX.: CORREIOS, MANUTENÇÃO) -->
         <div id="balloonBar" class="balloon-bar" aria-label="Balões de direcionamento de conversas">
-          <span class="balloon-bar-label">🗂️ Filas:</span>
+          <span class="balloon-bar-label">🗂️ Balões:</span>
           <div id="balloonBarPills" class="balloon-pills-scroll"></div>
-          <button id="btnNewBalloon" type="button" class="balloon-add-btn" title="Criar novo balão para direcionar conversas (ex.: Correios)">+ Novo Balão</button>
+          <button id="btnNewBalloon" type="button" class="balloon-add-btn" title="Criar novo balão para direcionar mensagens (ex.: Correios)">+ Novo Balão</button>
         </div>
 
         <!-- MODO 1 TELA -->
@@ -314,13 +319,6 @@
                 <button class="filter-pill" data-chat-filter="direct">Individuais</button>
                 <button class="filter-pill" data-chat-filter="groups">Grupos</button>
                 <button class="filter-pill" data-chat-filter="contacts">Contatos <span id="contactsFilterCount" class="pill-mini-count hidden">0</span></button>
-              </div>
-              <div id="activeBalloonBanner" class="active-balloon-banner hidden">
-                <span id="activeBalloonLabel" class="active-balloon-label"></span>
-                <div class="row-gap" style="gap:5px">
-                  <button id="btnEditActiveBalloon" type="button" class="balloon-mini-btn">Editar</button>
-                  <button id="btnClearActiveBalloon" type="button" class="balloon-mini-btn close" title="Voltar para todas as conversas">✕ Todas</button>
-                </div>
               </div>
             </div>
             <div id="ticketsList" class="tickets-list">
@@ -359,7 +357,6 @@
                   </div>
                 </div>
                 <div class="row-gap">
-                  <button id="btnChatBalloon" type="button" class="btn chat-balloon-btn sm" title="Direcionar esta conversa para um balão (ex.: Correios)">📦 Balão</button>
                   <button id="btnCallContact" type="button" class="btn icon-btn sm-icon call-head-btn hidden" title="Fazer ligação de voz pelo WhatsApp">
                     <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
                   </button>
@@ -409,6 +406,7 @@
                   <span class="select-hint">Clique em outras mensagens para marcar várias</span>
                 </div>
                 <div class="row-gap">
+                  <button id="btnSelectBalloon" type="button" class="btn chat-balloon-btn sm" title="Enviar mensagens selecionadas para um balão (ex.: Correios)">📦 Balão</button>
                   <button id="btnSelectPin" type="button" class="btn pin-action-btn sm">📌 Plantão</button>
                   <button id="btnSelectForward" class="btn primary sm">Encaminhar →</button>
                 </div>
@@ -812,6 +810,10 @@
     <button type="button" class="ctx-item pin-accent" id="ctxPinBtn" data-ctx-action="pin">
       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
       <span>Salvar no Topo (Plantão)</span>
+    </button>
+    <button type="button" class="ctx-item balloon-accent" id="ctxBalloonBtn" data-ctx-action="balloon">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+      <span>Enviar para Balão…</span>
     </button>
     <button type="button" class="ctx-item" id="ctxForwardBtn" data-ctx-action="forward">
       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/></svg>
@@ -1368,7 +1370,7 @@
         <button id="btnCloseBalloonModal" type="button" class="btn ghost sm" title="Fechar">✕</button>
       </div>
       <div class="muted" style="font-size:12.5px;margin-bottom:10px">
-        Crie balões como <strong>📦 Correios</strong> ou <strong>🔧 Manutenção</strong> para agrupar conversas manualmente (1 clique) ou automaticamente por palavras-chave.
+        Crie balões como <strong>📦 Correios</strong> ou <strong>🔧 Manutenção</strong> para direcionar <strong>mensagens específicas</strong> (via menu da mensagem ou seleção múltipla) ou automaticamente por palavras-chave.
       </div>
 
       <div class="row-gap">
