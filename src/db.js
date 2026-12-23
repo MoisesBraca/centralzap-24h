@@ -120,6 +120,25 @@ db.exec(`
     PRIMARY KEY (ticket_id, tag_id)
   );
 
+  CREATE TABLE IF NOT EXISTS chat_balloons (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    icon TEXT NOT NULL DEFAULT '📦',
+    color TEXT NOT NULL DEFAULT '#f59e0b',
+    keywords TEXT NOT NULL DEFAULT '',
+    auto_route INTEGER NOT NULL DEFAULT 1,
+    position INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS ticket_balloons (
+    ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    balloon_id INTEGER NOT NULL REFERENCES chat_balloons(id) ON DELETE CASCADE,
+    added_by TEXT NOT NULL DEFAULT 'manual',
+    added_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (ticket_id, balloon_id)
+  );
+
   CREATE TABLE IF NOT EXISTS notes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
@@ -1008,6 +1027,7 @@ function enrichTicket(row) {
     ...row,
     is_group: Boolean(row.is_group),
     tags: getTicketTags(row.id),
+    balloon_ids: getTicketBalloonIds(row.id),
   };
 }
 
@@ -1028,11 +1048,161 @@ function enrichTicketsBatch(rows) {
     }
     arr.push({ id: r.id, name: r.name, color: r.color });
   }
+  const allBalloonLinks = db
+    .prepare('SELECT ticket_id, balloon_id FROM ticket_balloons ORDER BY added_at ASC')
+    .all();
+  const balloonsByTicket = new Map();
+  for (const r of allBalloonLinks) {
+    let arr = balloonsByTicket.get(r.ticket_id);
+    if (!arr) {
+      arr = [];
+      balloonsByTicket.set(r.ticket_id, arr);
+    }
+    arr.push(Number(r.balloon_id));
+  }
   return rows.map((row) => ({
     ...row,
     is_group: Boolean(row.is_group),
     tags: byTicket.get(row.id) || [],
+    balloon_ids: balloonsByTicket.get(row.id) || [],
   }));
+}
+
+// --- Chat Balloons (Routing Queues / Folders like "Correios") ---
+function normalizeMatchText(str) {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+function formatBalloonRow(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    name: row.name,
+    icon: row.icon || '📦',
+    color: row.color || '#f59e0b',
+    keywords: row.keywords || '',
+    auto_route: Boolean(row.auto_route),
+    position: Number(row.position || 0),
+    created_at: row.created_at,
+  };
+}
+
+function listChatBalloons() {
+  return db
+    .prepare('SELECT * FROM chat_balloons ORDER BY position ASC, id ASC')
+    .all()
+    .map(formatBalloonRow);
+}
+
+function getChatBalloonById(id) {
+  const row = db.prepare('SELECT * FROM chat_balloons WHERE id = ?').get(Number(id));
+  return formatBalloonRow(row);
+}
+
+function createChatBalloon({ name, icon = '📦', color = '#f59e0b', keywords = '', auto_route = true } = {}) {
+  const cleanName = String(name || '').trim().slice(0, 60);
+  if (!cleanName) throw new Error('Informe o nome do balão (ex.: Correios).');
+  const existing = db.prepare('SELECT id FROM chat_balloons WHERE LOWER(name) = LOWER(?)').get(cleanName);
+  if (existing) throw new Error(`Já existe um balão chamado "${cleanName}".`);
+  const cleanIcon = String(icon || '📦').trim().slice(0, 8) || '📦';
+  const cleanColor = /^#[0-9a-fA-F]{6}$/.test(String(color || '').trim()) ? String(color).trim().toLowerCase() : '#f59e0b';
+  const cleanKeywords = String(keywords || '').trim().slice(0, 500);
+  const maxPos = db.prepare('SELECT COALESCE(MAX(position), 0) AS m FROM chat_balloons').get()?.m || 0;
+  const res = db
+    .prepare('INSERT INTO chat_balloons (name, icon, color, keywords, auto_route, position) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(cleanName, cleanIcon, cleanColor, cleanKeywords, auto_route ? 1 : 0, Number(maxPos) + 1);
+  return getChatBalloonById(res.lastInsertRowid);
+}
+
+function updateChatBalloon(id, patch = {}) {
+  const cur = getChatBalloonById(id);
+  if (!cur) return null;
+  const sets = [];
+  const params = [];
+  if (patch.name !== undefined) {
+    const cleanName = String(patch.name || '').trim().slice(0, 60);
+    if (!cleanName) throw new Error('O nome do balão não pode ficar vazio.');
+    const conflict = db
+      .prepare('SELECT id FROM chat_balloons WHERE LOWER(name) = LOWER(?) AND id != ?')
+      .get(cleanName, Number(id));
+    if (conflict) throw new Error(`Já existe outro balão chamado "${cleanName}".`);
+    sets.push('name = ?');
+    params.push(cleanName);
+  }
+  if (patch.icon !== undefined) {
+    sets.push('icon = ?');
+    params.push(String(patch.icon || '📦').trim().slice(0, 8) || '📦');
+  }
+  if (patch.color !== undefined) {
+    const cleanColor = /^#[0-9a-fA-F]{6}$/.test(String(patch.color || '').trim()) ? String(patch.color).trim().toLowerCase() : cur.color;
+    sets.push('color = ?');
+    params.push(cleanColor);
+  }
+  if (patch.keywords !== undefined) {
+    sets.push('keywords = ?');
+    params.push(String(patch.keywords || '').trim().slice(0, 500));
+  }
+  if (patch.auto_route !== undefined) {
+    sets.push('auto_route = ?');
+    params.push(patch.auto_route ? 1 : 0);
+  }
+  if (sets.length) {
+    params.push(Number(id));
+    db.prepare(`UPDATE chat_balloons SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+  }
+  return getChatBalloonById(id);
+}
+
+function deleteChatBalloon(id) {
+  db.prepare('DELETE FROM chat_balloons WHERE id = ?').run(Number(id));
+}
+
+function getTicketBalloonIds(ticketId) {
+  return db
+    .prepare('SELECT balloon_id FROM ticket_balloons WHERE ticket_id = ? ORDER BY added_at ASC')
+    .all(Number(ticketId))
+    .map((r) => Number(r.balloon_id));
+}
+
+function setTicketBalloon(ticketId, balloonId, attach = true, addedBy = 'manual') {
+  const tid = Number(ticketId);
+  const bid = Number(balloonId);
+  if (attach) {
+    db.prepare('INSERT OR IGNORE INTO ticket_balloons (ticket_id, balloon_id, added_by, added_at) VALUES (?, ?, ?, ?)').run(
+      tid,
+      bid,
+      addedBy === 'auto' ? 'auto' : 'manual',
+      Date.now()
+    );
+  } else {
+    db.prepare('DELETE FROM ticket_balloons WHERE ticket_id = ? AND balloon_id = ?').run(tid, bid);
+  }
+  return getTicketById(tid);
+}
+
+function autoRouteTicketToBalloons(ticketId, text) {
+  const norm = normalizeMatchText(text);
+  if (!norm || norm.length < 2) return [];
+  const balloons = listChatBalloons();
+  const matched = [];
+  for (const b of balloons) {
+    if (!b.auto_route || !b.keywords) continue;
+    const terms = String(b.keywords)
+      .split(/[,;\n]+/)
+      .map((t) => normalizeMatchText(t).trim())
+      .filter((t) => t.length >= 2);
+    if (!terms.length) continue;
+    if (terms.some((term) => norm.includes(term))) {
+      const info = db
+        .prepare('INSERT OR IGNORE INTO ticket_balloons (ticket_id, balloon_id, added_by, added_at) VALUES (?, ?, ?, ?)')
+        .run(Number(ticketId), b.id, 'auto', Date.now());
+      if (Number(info?.changes || 0) > 0) matched.push(b);
+    }
+  }
+  return matched;
 }
 
 function getTicketById(id) {
@@ -2323,6 +2493,13 @@ module.exports = {
   createWebhook,
   deleteWebhook,
   getTicketById,
+  listChatBalloons,
+  getChatBalloonById,
+  createChatBalloon,
+  updateChatBalloon,
+  deleteChatBalloon,
+  setTicketBalloon,
+  autoRouteTicketToBalloons,
   findTicketForPresence,
   upsertTicketFromChat,
   listTickets,

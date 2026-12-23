@@ -1511,6 +1511,11 @@ class WppManager {
     }
 
     const formattedMsg = { ...saved, from_me: Boolean(saved.from_me), deleted: Boolean(saved.deleted) };
+    if (!fromMe && formattedMsg.body) {
+      try {
+        db.autoRouteTicketToBalloons(ticket.id, formattedMsg.body);
+      } catch {}
+    }
     const freshTicket = db.getTicketById(ticket.id);
 
     if (client && isMediaMessage(message) && !formattedMsg.media_url) {

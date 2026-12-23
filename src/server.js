@@ -366,6 +366,8 @@ function formatAuditActionLabel(action) {
     security_origin_blocked: 'Origem cross-site bloqueada (CSRF/CORS)',
     security_upload_blocked: 'Upload suspeito bloqueado',
     backup_manual: 'Backup manual do banco de dados',
+    balloon_create: 'Criou balão de fila',
+    balloon_delete: 'Removeu balão de fila',
   };
   return map[action] || action || 'Evento';
 }
@@ -1160,6 +1162,7 @@ const server = http.createServer(async (req, res) => {
           users: isAdmin ? db.listUsers() : [],
           condos: db.listCondos(),
           tags: db.listTags(),
+          chatBalloons: db.listChatBalloons(),
           boardStages: db.listBoardStages(),
           quickReplies: db.listQuickReplies(),
           autoRules: canReplies ? db.listAutoRules() : [],
@@ -1565,6 +1568,18 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 200, { ticket: updated });
         }
 
+        if (req.method === 'POST' && sub === 'balloons') {
+          if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 60, key: `tk-bl:${currentUser.id}` })) return;
+          const body = await readJsonBody(req, 8 * 1024);
+          const balloonId = Number(body.balloonId || 0);
+          if (!balloonId || !db.getChatBalloonById(balloonId)) {
+            return sendJson(res, 404, { error: 'Balão não encontrado.' });
+          }
+          const updated = db.setTicketBalloon(ticketId, balloonId, body.attach !== false, 'manual');
+          broadcast('ticket-update', updated);
+          return sendJson(res, 200, { ticket: updated });
+        }
+
         if (req.method === 'GET' && sub === 'notes') {
           return sendJson(res, 200, { notes: db.listNotes(ticketId) });
         }
@@ -1718,6 +1733,79 @@ const server = http.createServer(async (req, res) => {
             color: validators.validateHexColor(body.color, '#22c55e'),
           }),
         });
+      }
+
+      // Chat Balloons (Routing queues like "Correios")
+      if (req.method === 'GET' && pathname === '/api/balloons') {
+        return sendJson(res, 200, { balloons: db.listChatBalloons() });
+      }
+      if (req.method === 'POST' && pathname === '/api/balloons') {
+        if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 30, key: `bl-create:${currentUser.id}` })) return;
+        const body = await readJsonBody(req, 16 * 1024);
+        try {
+          const balloon = db.createChatBalloon({
+            name: body.name,
+            icon: body.icon || '📦',
+            color: validators.validateHexColor(body.color, '#f59e0b'),
+            keywords: body.keywords || '',
+            auto_route: body.auto_route !== false,
+          });
+          db.createAuditLog({
+            action: 'balloon_create',
+            actor_user_id: currentUser.id,
+            actor_name: currentUser.name,
+            actor_email: currentUser.email,
+            actor_role: currentUser.role,
+            original_body: `Criou balão "${balloon.icon} ${balloon.name}"${balloon.keywords ? ` (palavras-chave: ${balloon.keywords})` : ''}`,
+          });
+          const balloons = db.listChatBalloons();
+          broadcast('balloons-updated', { balloons });
+          return sendJson(res, 201, { balloon, balloons });
+        } catch (err) {
+          return sendJson(res, 400, { error: safeErrorMessage(err) });
+        }
+      }
+      const balloonIdMatch = pathname.match(/^\/api\/balloons\/(\d+)$/);
+      if (balloonIdMatch) {
+        const bId = Number(balloonIdMatch[1]);
+        if (req.method === 'PATCH') {
+          if (!requireRateLimit(req, res, { windowMs: 60 * 1000, max: 30, key: `bl-edit:${currentUser.id}` })) return;
+          const body = await readJsonBody(req, 16 * 1024);
+          try {
+            const balloon = db.updateChatBalloon(bId, {
+              name: body.name,
+              icon: body.icon,
+              color: body.color !== undefined ? validators.validateHexColor(body.color, '#f59e0b') : undefined,
+              keywords: body.keywords,
+              auto_route: body.auto_route,
+            });
+            if (!balloon) return sendJson(res, 404, { error: 'Balão não encontrado.' });
+            const balloons = db.listChatBalloons();
+            broadcast('balloons-updated', { balloons });
+            return sendJson(res, 200, { balloon, balloons });
+          } catch (err) {
+            return sendJson(res, 400, { error: safeErrorMessage(err) });
+          }
+        }
+        if (req.method === 'DELETE') {
+          if (currentUser.role !== 'admin' && !db.hasPermission(currentUser, 'can_manage_replies')) {
+            return sendJson(res, 403, { error: 'Apenas supervisores ou perfis autorizados podem excluir balões.' });
+          }
+          const existing = db.getChatBalloonById(bId);
+          if (!existing) return sendJson(res, 404, { error: 'Balão não encontrado.' });
+          db.deleteChatBalloon(bId);
+          db.createAuditLog({
+            action: 'balloon_delete',
+            actor_user_id: currentUser.id,
+            actor_name: currentUser.name,
+            actor_email: currentUser.email,
+            actor_role: currentUser.role,
+            original_body: `Removeu balão "${existing.icon} ${existing.name}"`,
+          });
+          const balloons = db.listChatBalloons();
+          broadcast('balloons-updated', { balloons });
+          return sendJson(res, 200, { ok: true, balloons });
+        }
       }
 
       // Auto Rules (Mensagens Automáticas — exige can_manage_replies)

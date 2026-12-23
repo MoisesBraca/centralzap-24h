@@ -31,6 +31,10 @@
     editingSession: null,
     quickReplies: [],
     autoRules: [],
+    chatBalloons: [],
+    activeBalloonId: null,
+    editingBalloonId: null,
+    balloonTargetTicketId: null,
     allTickets: [],
     tickets: [],
     contacts: [],
@@ -476,6 +480,7 @@
       state.sessionConfigs = boot.sessionConfigs || [];
       state.quickReplies = boot.quickReplies || [];
       state.autoRules = boot.autoRules || [];
+      state.chatBalloons = boot.chatBalloons || [];
       state.pinnedNotes = boot.pinnedNotes || [];
       state.updateState = boot.updateState || null;
       state.copilotState = boot.copilotState || null;
@@ -490,6 +495,7 @@
       applyRoleUI();
       renderCallWidget();
       renderPinBar();
+      renderBalloonBar();
       renderUpdateUI();
       renderCopilotUI();
       renderRadarUI();
@@ -773,6 +779,23 @@
       }
       beep('audit');
       showAuditAlertBalloon(audit);
+    });
+
+    es.addEventListener('balloons-updated', (e) => {
+      try {
+        const payload = JSON.parse(e.data);
+        state.chatBalloons = Array.isArray(payload.balloons) ? payload.balloons : [];
+        if (state.activeBalloonId && !state.chatBalloons.some((b) => b.id === state.activeBalloonId)) {
+          state.activeBalloonId = null;
+        }
+        renderBalloonBar();
+        refilterTickets();
+        if (state.activeTicketId) {
+          const act = state.allTickets.find((x) => x.id === state.activeTicketId);
+          if (act) updateChatBalloonButton(act);
+        }
+        if (state.splitMode) renderSplitPanes(false);
+      } catch {}
     });
 
     es.addEventListener('pin-updated', (e) => {
@@ -1395,6 +1418,11 @@
     const selSession = state.sessionFilter || 'all';
     if (selSession !== 'all' && t.session_name !== selSession) return false;
 
+    if (state.activeBalloonId) {
+      const ids = Array.isArray(t.balloon_ids) ? t.balloon_ids : [];
+      if (!ids.includes(Number(state.activeBalloonId))) return false;
+    }
+
     const isGroup = Boolean(t.is_group || cid.endsWith('@g.us'));
     if (state.chatFilter === 'unread' && !(Number(t.unread_count || 0) > 0)) return false;
     if (state.chatFilter === 'waiting' && !state.radarMap[t.id]?.needs_reply) return false;
@@ -1773,6 +1801,7 @@
         const bodyTxt = displayBody(t.last_message_text);
         const radarCls = getTicketRadarClass(t);
         const radarRowHtml = buildTicketRadarRowHtml(t);
+        const blTagsHtml = buildTicketBalloonTagsHtml(t);
         return `
           <div class="ticket-item ${radarCls} ${t.id === state.activeTicketId ? 'active' : ''}" data-ticket="${t.id}">
             <div class="avatar">${avatarInnerHtml(t)}</div>
@@ -1788,6 +1817,7 @@
                   ${hasUnread ? `<span class="unread-badge">${t.unread_count}</span>` : ''}
                 </span>
               </div>
+              ${blTagsHtml}
               ${radarRowHtml}
             </div>
           </div>
@@ -1803,6 +1833,10 @@
 
     $('ticketsList').querySelectorAll('[data-ticket]').forEach((el) => {
       el.addEventListener('click', () => selectTicket(Number(el.dataset.ticket)));
+      el.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        openBalloonPicker(Number(el.dataset.ticket), el, { x: e.clientX, y: e.clientY });
+      });
     });
     $('ticketsList').querySelectorAll('[data-open-contact]').forEach((el) => {
       el.addEventListener('click', () => {
@@ -1822,6 +1856,7 @@
     $('chatContactName').textContent = name;
     $('chatAccountTag').innerHTML = `<i style="background:${accColor}"></i>${esc(accLabel)}`;
     $('chatContactSub').textContent = phone === name ? 'WhatsApp' : phone;
+    updateChatBalloonButton(ticket);
     const callBtn = $('btnCallContact');
     if (callBtn) {
       const canCall = !ticket.is_group && Boolean(getSessionInfo(ticket.session_name).online);
@@ -2823,6 +2858,13 @@
     renderSinglePastePreview();
   });
 
+  // --- AUTO-RESIZE COMPOSER (supports Shift+Enter multi-line like WhatsApp Web) ---
+  function autoResizeComposer(el) {
+    if (!el || el.tagName !== 'TEXTAREA') return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(132, Math.max(38, el.scrollHeight))}px`;
+  }
+
   // --- SEND TEXT / FILE / AUDIO ---
   async function sendCurrentMessage() {
     if (!state.activeTicketId) return;
@@ -2834,6 +2876,7 @@
       const pending = state.pendingPaste;
       state.sendingPaste = true;
       $('chatInput').value = '';
+      autoResizeComposer($('chatInput'));
       $('quickReplyPopup').classList.add('hidden');
       $('pastePreviewName').textContent = `Enviando ${pending.filename}...`;
       try {
@@ -2859,6 +2902,7 @@
     const quotedWaId = state.replyTo?.waId || null;
     const quotedBody = state.replyTo?.body || null;
     $('chatInput').value = '';
+    autoResizeComposer($('chatInput'));
     state.replyTo = null;
     renderReplyPreview();
     $('quickReplyPopup').classList.add('hidden');
@@ -2889,7 +2933,7 @@
 
   $('btnSendMsg').addEventListener('click', sendCurrentMessage);
   $('chatInput').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.repeat) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !e.repeat) {
       e.preventDefault();
       sendCurrentMessage();
     } else if (e.key === 'Escape' && state.pendingPaste) {
@@ -2900,6 +2944,7 @@
   });
 
   $('chatInput').addEventListener('input', () => {
+    autoResizeComposer($('chatInput'));
     const val = $('chatInput').value;
     if (state.activeTicketId && val.trim() && !val.startsWith('/')) {
       const now = Date.now();
@@ -2925,6 +2970,7 @@
     $('quickReplyPopup').querySelectorAll('[data-qr-fill]').forEach((el) => {
       el.addEventListener('click', () => {
         $('chatInput').value = el.dataset.qrFill;
+        autoResizeComposer($('chatInput'));
         $('quickReplyPopup').classList.add('hidden');
         $('chatInput').focus();
       });
@@ -3479,6 +3525,7 @@
                   </div>
                 </div>
                 <div class="row-gap">
+                  <button id="splitBalloon${idx}" type="button" class="btn chat-balloon-btn sm ${Array.isArray(activeTicket.balloon_ids) && activeTicket.balloon_ids.length ? 'has-balloons' : ''}" title="Direcionar conversa para um balão">${formatBalloonBtnLabel(activeTicket)}</button>
                   ${!activeTicket.is_group && info.online ? `<button id="splitCall${idx}" type="button" class="btn icon-btn sm-icon call-head-btn" title="Ligar pelo WhatsApp">${ICON_PHONE}</button>` : ''}
                   ${showSplitRadarBtn ? `<button id="splitAiRadar${idx}" type="button" class="btn chat-radar-btn sm" title="Analisar conversa no Radar IA (extrai dados e prepara resposta)">⚡</button>` : ''}
                   ${showSplitSum ? `<button id="splitAiSum${idx}" type="button" class="btn chat-ai-btn sm" title="Resumir conversa ou gerar ocorrência (Copiloto IA)">✨</button>` : ''}
@@ -3548,7 +3595,7 @@
                 ${showSplitComp ? `<button id="splitAiComp${idx}" type="button" class="btn ai-compose-btn" title="Copiloto IA: clique com o campo vazio para Sugerir Resposta, ou com texto para Melhorar (Shift+Clique = Tom Diplomático)">✨</button>` : ''}
                 <button id="splitEmoji${idx}" type="button" class="btn icon-btn" title="Emojis">${ICON_EMOJI}</button>
                 <button id="splitAttach${idx}" class="btn icon-btn" title="Anexar arquivo">${ICON_ATTACH}</button>
-                <input id="splitInput${idx}" type="text" placeholder="Responder em ${esc(info.label)}..." />
+                <textarea id="splitInput${idx}" rows="1" placeholder="Responder em ${esc(info.label)}... (Shift+Enter pula linha)"></textarea>
                 <button id="splitMic${idx}" class="btn icon-btn" title="Gravar áudio">${ICON_MIC}</button>
                 <button id="splitSend${idx}" class="btn send-btn" title="Enviar">${ICON_SEND}</button>
               </div>
@@ -3606,6 +3653,7 @@
         const inp = document.getElementById(`splitInput${idx}`);
         if (inp && splitDraftTxt) {
           inp.value = splitDraftTxt;
+          autoResizeComposer(inp);
           inp.focus();
           toast('✨ Rascunho inserido! Revise e aperte Enter.');
         }
@@ -3617,6 +3665,10 @@
       document.getElementById(`splitRadarClose${idx}`)?.addEventListener('click', () => {
         if (splitRadar) state.radarDraftDismissed[activeTicket.id] = splitRadar.last_msg_wa_id || '1';
         renderSplitPane(idx);
+      });
+      document.getElementById(`splitBalloon${idx}`)?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openBalloonPicker(activeTicket.id, e.currentTarget);
       });
       document.getElementById(`splitCall${idx}`)?.addEventListener('click', () => {
         startVoiceCallForTicket(activeTicket.id);
@@ -3692,6 +3744,7 @@
           const pending = pane.pendingPaste;
           pane.sendingPaste = true;
           inp.value = '';
+          autoResizeComposer(inp);
           const nm = document.getElementById(`splitPasteName${idx}`);
           if (nm) nm.textContent = `Enviando ${pending.filename}...`;
           try {
@@ -3716,6 +3769,7 @@
         const quotedWaId = pane.replyTo?.waId || null;
         const quotedBody = pane.replyTo?.body || null;
         inp.value = '';
+        autoResizeComposer(inp);
         pane.replyTo = null;
         document.getElementById(`splitReply${idx}`).classList.add('hidden');
 
@@ -3753,8 +3807,9 @@
       inpEl.addEventListener('focus', () => {
         state.activeSplitIdx = idx;
       });
+      inpEl.addEventListener('input', () => autoResizeComposer(inpEl));
       inpEl.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' && !e.repeat) {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !e.repeat) {
           e.preventDefault();
           sendSplitMsg();
         } else if (e.key === 'Escape' && pane.pendingPaste) {
@@ -4689,6 +4744,7 @@
     const start = typeof inputEl.selectionStart === 'number' ? inputEl.selectionStart : inputEl.value.length;
     const end = typeof inputEl.selectionEnd === 'number' ? inputEl.selectionEnd : inputEl.value.length;
     inputEl.value = inputEl.value.slice(0, start) + emoji + inputEl.value.slice(end);
+    autoResizeComposer(inputEl);
     const nextPos = start + emoji.length;
     inputEl.focus();
     try {
@@ -4857,6 +4913,10 @@
         return { label: 'Upload bloqueado', pillCls: 'everyone', entryCls: 'scope-everyone' };
       case 'backup_manual':
         return { label: 'Backup manual', pillCls: 'system', entryCls: 'scope-system' };
+      case 'balloon_create':
+        return { label: 'Criou balão de fila', pillCls: 'me', entryCls: 'scope-me' };
+      case 'balloon_delete':
+        return { label: 'Removeu balão de fila', pillCls: 'system', entryCls: 'scope-system' };
       default:
         return { label: action || 'Evento', pillCls: 'system', entryCls: 'scope-system' };
     }
@@ -5390,6 +5450,14 @@
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       if (lightboxState.open) return;
+      if (!$('balloonPickerMenu')?.classList.contains('hidden')) {
+        closeBalloonPicker();
+        return;
+      }
+      if (!$('balloonModal')?.classList.contains('hidden')) {
+        closeBalloonModal();
+        return;
+      }
       if (emojiState.open) closeEmojiPicker();
       if (!$('aiResultModal')?.classList.contains('hidden')) {
         $('aiResultModal').classList.add('hidden');
@@ -6629,6 +6697,7 @@
         const res = await api('/api/copilot/improve', 'POST', { text: draft, tone, ticketId });
         if (res.improved) {
           inputEl.value = res.improved;
+      autoResizeComposer(inputEl);
           inputEl.focus();
           toast(diplomatic ? '✨ Texto ajustado em tom diplomático! Revise e envie.' : '✨ Texto melhorado! Revise antes de enviar.');
         }
@@ -6636,6 +6705,7 @@
         const res = await api('/api/copilot/suggest', 'POST', { ticketId, tone });
         if (res.suggestion) {
           inputEl.value = res.suggestion;
+      autoResizeComposer(inputEl);
           inputEl.focus();
           toast(diplomatic ? '✨ Sugestão diplomática preenchida! Revise antes de enviar.' : '✨ Sugestão pronta na caixa! Revise e aperte Enter.');
         }
@@ -7161,6 +7231,7 @@
     const txt = calm ? r.draft_calm || r.draft_normal : r.draft_normal || r.draft_calm;
     if (txt && $('chatInput')) {
       $('chatInput').value = txt;
+      autoResizeComposer($('chatInput'));
       $('chatInput').focus();
       toast('✨ Resposta inserida! Revise e aperte Enter para enviar.');
     }
@@ -8046,6 +8117,311 @@
       }
     }, 2000);
   }
+
+  // --- CHAT BALLOONS / ROUTING QUEUES (e.g., "📦 Correios") ---
+  function getBalloonById(id) {
+    return (state.chatBalloons || []).find((b) => Number(b.id) === Number(id)) || null;
+  }
+
+  function formatBalloonBtnLabel(ticket) {
+    const ids = Array.isArray(ticket?.balloon_ids) ? ticket.balloon_ids : [];
+    const matched = ids.map(getBalloonById).filter(Boolean);
+    if (!matched.length) return '📦 Balão';
+    if (matched.length === 1) return `${matched[0].icon} ${matched[0].name}`;
+    return `${matched[0].icon} ${matched[0].name} +${matched.length - 1}`;
+  }
+
+  function updateChatBalloonButton(ticket) {
+    const btn = $('btnChatBalloon');
+    if (!btn) return;
+    const ids = Array.isArray(ticket?.balloon_ids) ? ticket.balloon_ids : [];
+    const matched = ids.map(getBalloonById).filter(Boolean);
+    btn.textContent = formatBalloonBtnLabel(ticket);
+    btn.classList.toggle('has-balloons', matched.length > 0);
+  }
+
+  function buildTicketBalloonTagsHtml(ticket) {
+    const ids = Array.isArray(ticket?.balloon_ids) ? ticket.balloon_ids : [];
+    if (!ids.length || !state.chatBalloons?.length) return '';
+    const matched = ids.map(getBalloonById).filter(Boolean);
+    if (!matched.length) return '';
+    return `<div class="ticket-balloon-tags">${matched
+      .slice(0, 3)
+      .map((b) => `<span class="ticket-balloon-tag" style="--bl-color:${esc(b.color)}">${esc(b.icon)} ${esc(b.name)}</span>`)
+      .join('')}</div>`;
+  }
+
+  function renderBalloonBar() {
+    const pillsEl = $('balloonBarPills');
+    if (!pillsEl) return;
+    const selSession = state.sessionFilter || 'all';
+    const baseTickets = (state.allTickets || []).filter((t) => selSession === 'all' || t.session_name === selSession);
+    const balloons = state.chatBalloons || [];
+
+    if (!balloons.length) {
+      pillsEl.innerHTML = '<span class="balloon-empty-hint">Crie um balão como "📦 Correios" para direcionar e filtrar conversas</span>';
+    } else {
+      pillsEl.innerHTML = balloons
+        .map((b) => {
+          const matching = baseTickets.filter((t) => Array.isArray(t.balloon_ids) && t.balloon_ids.includes(b.id));
+          const hasUnread = matching.some((t) => Number(t.unread_count || 0) > 0);
+          const isActive = Number(state.activeBalloonId) === Number(b.id);
+          return `<button type="button" class="balloon-pill ${isActive ? 'active' : ''}" data-balloon-filter="${b.id}" style="--bl-color:${esc(b.color)}" title="${esc(b.auto_route && b.keywords ? `Automático: ${b.keywords}` : 'Direcionamento manual')}">${hasUnread ? '<span class="balloon-pill-unread"></span>' : ''}<span>${esc(b.icon)} ${esc(b.name)}</span><span class="balloon-pill-cnt">${matching.length}</span></button>`;
+        })
+        .join('');
+
+      pillsEl.querySelectorAll('[data-balloon-filter]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const id = Number(btn.dataset.balloonFilter);
+          state.activeBalloonId = Number(state.activeBalloonId) === id ? null : id;
+          if (state.chatFilter === 'contacts') {
+            state.chatFilter = 'all';
+            document.querySelectorAll('.filter-pill').forEach((p) => p.classList.toggle('active', p.dataset.chatFilter === 'all'));
+          }
+          renderBalloonBar();
+          refilterTickets();
+        });
+      });
+    }
+
+    const banner = $('activeBalloonBanner');
+    if (banner) {
+      const activeB = state.activeBalloonId ? getBalloonById(state.activeBalloonId) : null;
+      banner.classList.toggle('hidden', !activeB);
+      if (activeB) {
+        banner.style.setProperty('--bl-color', activeB.color || '#f59e0b');
+        if ($('activeBalloonLabel')) {
+          $('activeBalloonLabel').textContent = `Filtrando: ${activeB.icon} ${activeB.name}`;
+        }
+      }
+    }
+  }
+
+  function closeBalloonPicker() {
+    $('balloonPickerMenu')?.classList.add('hidden');
+  }
+
+  function openBalloonPicker(ticketId, anchorEl, coords = null) {
+    const menu = $('balloonPickerMenu');
+    if (!menu) return;
+    const ticket = state.allTickets.find((t) => Number(t.id) === Number(ticketId));
+    if (!ticket) return;
+    const curIds = new Set(Array.isArray(ticket.balloon_ids) ? ticket.balloon_ids.map(Number) : []);
+    const balloons = state.chatBalloons || [];
+
+    menu.innerHTML = `
+      <div class="bl-pick-head">Direcionar: ${esc(displayContactName(ticket))}</div>
+      ${
+        balloons.length
+          ? balloons
+              .map((b) => {
+                const isOn = curIds.has(Number(b.id));
+                return `<button type="button" class="bl-pick-item ${isOn ? 'is-on' : ''}" data-pick-bl="${b.id}" style="--bl-color:${esc(b.color)}"><span class="bl-pick-check">${isOn ? '✓' : ''}</span><span>${esc(b.icon)} ${esc(b.name)}</span></button>`;
+              })
+              .join('')
+          : '<div class="muted" style="font-size:11.8px;padding:6px 8px">Nenhum balão criado ainda.</div>'
+      }
+      <div class="bl-pick-sep"></div>
+      <button type="button" class="bl-pick-new" data-pick-bl-new="1">+ Criar novo balão…</button>
+    `;
+
+    menu.classList.remove('hidden');
+    let left = 20;
+    let top = 20;
+    if (coords && typeof coords.x === 'number') {
+      left = coords.x;
+      top = coords.y;
+    } else if (anchorEl?.getBoundingClientRect) {
+      const r = anchorEl.getBoundingClientRect();
+      left = r.left;
+      top = r.bottom + 6;
+    }
+    const mw = menu.offsetWidth || 240;
+    const mh = menu.offsetHeight || 160;
+    left = Math.min(Math.max(10, left), window.innerWidth - mw - 10);
+    top = Math.min(Math.max(10, top), window.innerHeight - mh - 10);
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+
+    menu.querySelectorAll('[data-pick-bl]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const bId = Number(btn.dataset.pickBl);
+        const attach = !curIds.has(bId);
+        try {
+          const res = await api(`/api/tickets/${ticket.id}/balloons`, 'POST', { balloonId: bId, attach });
+          if (res?.ticket) upsertLocalTicket(res.ticket);
+          const bl = getBalloonById(bId);
+          toast(attach ? `Direcionado para ${bl?.icon || ''} ${bl?.name || 'balão'}!` : `Removido de ${bl?.name || 'balão'}.`);
+          renderBalloonBar();
+          refilterTickets();
+          if (state.activeTicketId === ticket.id) updateChatBalloonButton(res.ticket || ticket);
+          if (state.splitMode) renderSplitPanes(false);
+          closeBalloonPicker();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+    });
+    menu.querySelector('[data-pick-bl-new]')?.addEventListener('click', () => {
+      closeBalloonPicker();
+      openBalloonModal(null, ticket.id);
+    });
+  }
+
+  function renderBalloonModalList() {
+    const listEl = $('blExistingList');
+    if (!listEl) return;
+    const balloons = state.chatBalloons || [];
+    const canDel = state.user?.role === 'admin' || can('can_manage_replies');
+    listEl.innerHTML = balloons.length
+      ? balloons
+          .map(
+            (b) => `
+        <div class="bl-existing-row">
+          <div class="bl-existing-meta">
+            <div class="bl-existing-title">
+              <span class="bl-existing-dot" style="background:${esc(b.color)}"></span>
+              <span>${esc(b.icon)} ${esc(b.name)}</span>
+              ${b.auto_route && b.keywords ? '<span class="pill ok" style="font-size:10px;padding:1px 6px">Auto</span>' : '<span class="pill" style="font-size:10px;padding:1px 6px">Manual</span>'}
+            </div>
+            <div class="bl-existing-kw">${esc(b.keywords ? `Palavras-chave: ${b.keywords}` : 'Somente direcionamento manual')}</div>
+          </div>
+          <div class="row-gap" style="gap:5px">
+            <button type="button" class="btn secondary sm" data-bl-edit="${b.id}">Editar</button>
+            ${canDel ? `<button type="button" class="btn danger sm" data-bl-del="${b.id}">Excluir</button>` : ''}
+          </div>
+        </div>`
+          )
+          .join('')
+      : '<div class="muted" style="font-size:12px">Nenhum balão criado ainda. Crie acima o primeiro (ex.: Correios)!</div>';
+
+    listEl.querySelectorAll('[data-bl-edit]').forEach((btn) => {
+      btn.addEventListener('click', () => openBalloonModal(Number(btn.dataset.blEdit)));
+    });
+    listEl.querySelectorAll('[data-bl-del]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = Number(btn.dataset.blDel);
+        const b = getBalloonById(id);
+        if (!confirm(`Remover o balão "${b?.name || ''}"? As conversas não serão apagadas.`)) return;
+        try {
+          const res = await api(`/api/balloons/${id}`, 'DELETE');
+          state.chatBalloons = res.balloons || [];
+          if (Number(state.activeBalloonId) === id) state.activeBalloonId = null;
+          state.allTickets.forEach((t) => {
+            if (Array.isArray(t.balloon_ids)) t.balloon_ids = t.balloon_ids.filter((x) => Number(x) !== id);
+          });
+          renderBalloonModalList();
+          renderBalloonBar();
+          refilterTickets();
+          toast('Balão removido.');
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+    });
+  }
+
+  function syncBalloonPresetUI(icon, color) {
+    $('blIconPresets')?.querySelectorAll('[data-bl-icon]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.blIcon === icon);
+    });
+    $('blColorPresets')?.querySelectorAll('[data-bl-color]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.blColor.toLowerCase() === String(color || '').toLowerCase());
+    });
+  }
+
+  function openBalloonModal(editId = null, attachToTicketId = null) {
+    const existing = editId ? getBalloonById(editId) : null;
+    state.editingBalloonId = existing ? existing.id : null;
+    state.balloonTargetTicketId = attachToTicketId ? Number(attachToTicketId) : null;
+    $('balloonModalTitle').textContent = existing ? `Editar Balão: ${existing.icon} ${existing.name}` : 'Novo Balão de Fila';
+    $('blNameInput').value = existing?.name || '';
+    $('blIconInput').value = existing?.icon || '📦';
+    $('blAutoRoute').checked = existing ? Boolean(existing.auto_route) : true;
+    $('blKeywordsInput').value = existing?.keywords || '';
+    $('blKeywordsWrap')?.classList.toggle('hidden', !$('blAutoRoute').checked);
+    syncBalloonPresetUI($('blIconInput').value, existing?.color || '#f59e0b');
+    renderBalloonModalList();
+    $('balloonModal')?.classList.remove('hidden');
+    setTimeout(() => $('blNameInput')?.focus(), 40);
+  }
+
+  function closeBalloonModal() {
+    state.editingBalloonId = null;
+    state.balloonTargetTicketId = null;
+    $('balloonModal')?.classList.add('hidden');
+  }
+
+  $('btnNewBalloon')?.addEventListener('click', () => openBalloonModal(null));
+  $('btnCloseBalloonModal')?.addEventListener('click', closeBalloonModal);
+  $('btnCancelBalloonEdit')?.addEventListener('click', closeBalloonModal);
+  $('balloonModal')?.addEventListener('click', (e) => {
+    if (e.target === $('balloonModal')) closeBalloonModal();
+  });
+  $('btnClearActiveBalloon')?.addEventListener('click', () => {
+    state.activeBalloonId = null;
+    renderBalloonBar();
+    refilterTickets();
+  });
+  $('btnEditActiveBalloon')?.addEventListener('click', () => {
+    if (state.activeBalloonId) openBalloonModal(state.activeBalloonId);
+  });
+  $('btnChatBalloon')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!state.activeTicketId) return;
+    openBalloonPicker(state.activeTicketId, e.currentTarget);
+  });
+  $('blAutoRoute')?.addEventListener('change', () => {
+    $('blKeywordsWrap')?.classList.toggle('hidden', !$('blAutoRoute').checked);
+  });
+  $('blIconPresets')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-bl-icon]');
+    if (!btn) return;
+    $('blIconInput').value = btn.dataset.blIcon;
+    syncBalloonPresetUI(btn.dataset.blIcon, document.querySelector('.bl-color-dot.active')?.dataset.blColor || '#f59e0b');
+  });
+  $('blColorPresets')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-bl-color]');
+    if (!btn) return;
+    syncBalloonPresetUI($('blIconInput').value, btn.dataset.blColor);
+  });
+  $('btnSaveBalloon')?.addEventListener('click', async () => {
+    const name = ($('blNameInput')?.value || '').trim();
+    const icon = ($('blIconInput')?.value || '📦').trim() || '📦';
+    const color = document.querySelector('.bl-color-dot.active')?.dataset.blColor || '#f59e0b';
+    const auto_route = Boolean($('blAutoRoute')?.checked);
+    const keywords = ($('blKeywordsInput')?.value || '').trim();
+    if (!name) return toast('Informe o nome do balão (ex.: Correios).', true);
+    try {
+      const targetTicketId = state.balloonTargetTicketId;
+      let res;
+      if (state.editingBalloonId) {
+        res = await api(`/api/balloons/${state.editingBalloonId}`, 'PATCH', { name, icon, color, auto_route, keywords });
+        toast(`Balão "${res.balloon.icon} ${res.balloon.name}" atualizado!`);
+      } else {
+        res = await api('/api/balloons', 'POST', { name, icon, color, auto_route, keywords });
+        toast(`Balão "${res.balloon.icon} ${res.balloon.name}" criado!`);
+      }
+      state.chatBalloons = res.balloons || state.chatBalloons;
+      if (targetTicketId && res.balloon?.id && !state.editingBalloonId) {
+        const assignRes = await api(`/api/tickets/${targetTicketId}/balloons`, 'POST', { balloonId: res.balloon.id, attach: true });
+        if (assignRes?.ticket) upsertLocalTicket(assignRes.ticket);
+        if (state.activeTicketId === targetTicketId) updateChatBalloonButton(assignRes.ticket);
+      }
+      renderBalloonBar();
+      refilterTickets();
+      if (state.splitMode) renderSplitPanes(false);
+      closeBalloonModal();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+  document.addEventListener('click', (e) => {
+    const menu = $('balloonPickerMenu');
+    if (menu && !menu.classList.contains('hidden') && !menu.contains(e.target) && !e.target.closest('.chat-balloon-btn')) {
+      closeBalloonPicker();
+    }
+  });
 
   document.addEventListener('visibilitychange', syncUiFocusState);
   window.addEventListener('focus', syncUiFocusState);

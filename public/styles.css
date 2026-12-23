@@ -1175,15 +1175,26 @@ textarea { min-height: 82px; resize: vertical; }
   border-top: 1px solid var(--wa-border);
   display: flex;
   gap: 7px;
-  align-items: center;
+  align-items: flex-end;
 }
-.chat-composer input[type="text"] {
+.chat-composer input[type="text"],
+.chat-composer textarea {
   margin: 0;
   flex: 1;
   background: var(--wa-input);
-  border-radius: 999px;
+  border-radius: 20px;
   padding: 9px 14px;
   font-size: 13.5px;
+  line-height: 1.38;
+  font-family: inherit;
+}
+.chat-composer textarea {
+  min-height: 38px;
+  max-height: 132px;
+  height: 38px;
+  resize: none;
+  overflow-y: auto;
+  display: block;
 }
 
 /* Official WhatsApp-style Live Audio Recording Bar */
@@ -4164,4 +4175,266 @@ textarea { min-height: 82px; resize: vertical; }
   color: #00a884;
   font-weight: 600;
 }
+
+/* --- Chat Routing Balloons / Queues (e.g., "Correios") --- */
+.balloon-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  background: rgba(14, 24, 30, 0.92);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  min-height: 36px;
+  flex-shrink: 0;
+}
+.balloon-bar-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--wa-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.balloon-pills-scroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  flex: 1;
+  min-width: 0;
+  scrollbar-width: thin;
+  padding: 1px 0;
+}
+.balloon-empty-hint {
+  font-size: 11.5px;
+  color: rgba(174, 186, 193, 0.72);
+  white-space: nowrap;
+}
+.balloon-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3.5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--bl-color, #f59e0b);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--wa-text);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s ease, transform 0.1s ease, box-shadow 0.14s ease;
+}
+.balloon-pill:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+.balloon-pill.active {
+  background: var(--bl-color, #f59e0b);
+  color: #0b141a;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.16);
+}
+.balloon-pill-cnt {
+  background: rgba(0, 0, 0, 0.28);
+  color: inherit;
+  border-radius: 999px;
+  padding: 0 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.5;
+}
+.balloon-pill-unread {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #25d366;
+  box-shadow: 0 0 6px rgba(37, 211, 102, 0.8);
+  flex-shrink: 0;
+}
+.balloon-add-btn {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px dashed rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.1);
+  color: #fde68a;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s ease;
+}
+.balloon-add-btn:hover {
+  background: rgba(245, 158, 11, 0.22);
+}
+
+.active-balloon-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--bl-color, #f59e0b);
+  background: rgba(245, 158, 11, 0.12);
+  font-size: 11.8px;
+  font-weight: 700;
+  color: var(--wa-text);
+}
+.active-balloon-banner.hidden { display: none; }
+.active-balloon-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.balloon-mini-btn {
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(0, 0, 0, 0.24);
+  color: var(--wa-text);
+  font-size: 10.8px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.balloon-mini-btn:hover { background: rgba(255, 255, 255, 0.16); }
+.balloon-mini-btn.close { border-color: rgba(244, 63, 94, 0.35); color: #fda4af; }
+
+.chat-balloon-btn {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  background: rgba(245, 158, 11, 0.12);
+  color: #fde68a;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.chat-balloon-btn:hover { background: rgba(245, 158, 11, 0.24); }
+.chat-balloon-btn.has-balloons {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: rgba(245, 158, 11, 0.7);
+}
+
+.ticket-balloon-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+}
+.ticket-balloon-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--bl-color, #f59e0b);
+  background: rgba(255, 255, 255, 0.06);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.5;
+  color: #e9edef;
+}
+
+.balloon-picker-menu {
+  position: fixed;
+  z-index: 9500;
+  min-width: 230px;
+  max-width: 290px;
+  background: #142026;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+  padding: 6px;
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.58);
+}
+.balloon-picker-menu.hidden { display: none; }
+.bl-pick-head {
+  padding: 5px 8px 6px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--wa-muted);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  margin-bottom: 4px;
+}
+.bl-pick-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--wa-text);
+  font-size: 12.8px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.bl-pick-item:hover { background: rgba(255, 255, 255, 0.08); }
+.bl-pick-check {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  border: 1.5px solid rgba(255, 255, 255, 0.25);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+.bl-pick-item.is-on .bl-pick-check {
+  background: var(--bl-color, #f59e0b);
+  border-color: var(--bl-color, #f59e0b);
+  color: #0b141a;
+}
+.bl-pick-sep { height: 1px; background: rgba(255, 255, 255, 0.08); margin: 4px 2px; }
+.bl-pick-new {
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.12);
+  color: #fde68a;
+  font-size: 12.2px;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+}
+.bl-pick-new:hover { background: rgba(245, 158, 11, 0.22); }
+
+.balloon-modal-card { max-width: 500px; max-height: 90vh; overflow-y: auto; }
+.bl-preset-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 2px 0 10px; }
+.bl-icon-chip {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+  font-size: 16px;
+  cursor: pointer;
+}
+.bl-icon-chip.active { border-color: #f59e0b; background: rgba(245, 158, 11, 0.2); }
+.bl-color-row { display: flex; gap: 8px; margin: 4px 0 6px; }
+.bl-color-dot {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+}
+.bl-color-dot.active { border-color: #fff; box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.25); }
+.bl-existing-wrap { margin-top: 10px; }
+.bl-existing-list { display: flex; flex-direction: column; gap: 6px; max-height: 190px; overflow-y: auto; }
+.bl-existing-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.bl-existing-meta { min-width: 0; flex: 1; }
+.bl-existing-title { font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
+.bl-existing-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+.bl-existing-kw { font-size: 11px; color: var(--wa-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
 
