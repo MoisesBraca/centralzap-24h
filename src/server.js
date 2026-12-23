@@ -2819,7 +2819,16 @@ const server = http.createServer(async (req, res) => {
     const filePath = path.join(PUBLIC_DIR, safePath);
     if ((filePath === PUBLIC_DIR || filePath.startsWith(PUBLIC_DIR + path.sep)) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
       const ext = path.extname(filePath).toLowerCase();
-      res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream', 'X-Content-Type-Options': 'nosniff' });
+      const staticHeaders = {
+        'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+        'X-Content-Type-Options': 'nosniff',
+      };
+      if (ext === '.html' || ext === '.js' || ext === '.css') {
+        staticHeaders['Cache-Control'] = 'no-cache, no-store, must-revalidate';
+        staticHeaders['Pragma'] = 'no-cache';
+        staticHeaders['Expires'] = '0';
+      }
+      res.writeHead(200, staticHeaders);
       fs.createReadStream(filePath).pipe(res);
       return;
     }

@@ -2,6 +2,10 @@ const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
 const wppconnect = require('@wppconnect-team/wppconnect');
+// Silence noisy per-frame debug spam (e.g. "Emitting onCallAudioFrame") in server.log
+if (wppconnect.defaultLogger) {
+  wppconnect.defaultLogger.level = 'info';
+}
 const db = require('./db');
 const { validateWebhookUrlWithDns } = require('./urlGuard');
 const { remuxAudioDataUrlToOgg } = require('./audioRemux');

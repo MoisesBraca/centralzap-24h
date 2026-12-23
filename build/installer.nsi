@@ -33,8 +33,8 @@ RequestExecutionLevel user
 ShowInstDetails show
 ShowUnInstDetails show
 
-; Compactação LZMA sólida para instalador menor e download mais rápido
-SetCompressor /SOLID lzma
+; Compactação LZMA (descompressão rápida em atualizações silenciosas)
+SetCompressor lzma
 
 ; Metadados do arquivo EXE (Propriedades do Windows)
 VIProductVersion "${APP_VERSION}.0"

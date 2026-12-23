@@ -1339,6 +1339,51 @@
     </div>
   </div>
 
+  <!-- VISUALIZADOR DE IMAGENS INTEGRADO (ESTILO WHATSAPP WEB) -->
+  <div id="mediaLightbox" class="media-lightbox hidden" role="dialog" aria-modal="true" aria-label="Visualizador de imagem">
+    <div class="lb-topbar">
+      <div class="lb-meta">
+        <div id="lbAvatar" class="lb-avatar">?</div>
+        <div class="lb-meta-text">
+          <div id="lbSender" class="lb-sender">Imagem</div>
+          <div class="lb-sub">
+            <span id="lbTime"></span>
+            <span id="lbCounter" class="lb-counter"></span>
+          </div>
+        </div>
+      </div>
+      <div class="lb-tools">
+        <button id="lbZoomOut" type="button" class="lb-tool-btn" title="Diminuir zoom (−)" aria-label="Diminuir zoom">−</button>
+        <span id="lbZoomLabel" class="lb-zoom-label">100%</span>
+        <button id="lbZoomIn" type="button" class="lb-tool-btn" title="Aumentar zoom (+)" aria-label="Aumentar zoom">+</button>
+        <button id="lbRotate" type="button" class="lb-tool-btn" title="Girar 90°" aria-label="Girar imagem">↻</button>
+        <button id="lbDownload" type="button" class="lb-tool-btn lb-tool-wide" title="Baixar imagem" aria-label="Baixar imagem">⬇ Baixar</button>
+        <button id="lbClose" type="button" class="lb-tool-btn lb-close-btn" title="Fechar (Esc)" aria-label="Fechar visualizador">✕</button>
+      </div>
+    </div>
+
+    <div id="lbStage" class="lb-stage">
+      <button id="lbPrev" type="button" class="lb-nav lb-prev" title="Imagem anterior (←)" aria-label="Imagem anterior">‹</button>
+      <div id="lbCanvasWrap" class="lb-canvas-wrap">
+        <img id="lbImg" alt="Visualização da imagem" draggable="false" />
+      </div>
+      <button id="lbNext" type="button" class="lb-nav lb-next" title="Próxima imagem (→)" aria-label="Próxima imagem">›</button>
+    </div>
+
+    <div id="lbCaption" class="lb-caption hidden"></div>
+    <div id="lbThumbs" class="lb-thumbs hidden"></div>
+  </div>
+
+  <!-- OVERLAY DE ATUALIZAÇÃO EM ANDAMENTO -->
+  <div id="updateProgressOverlay" class="update-overlay hidden" role="alertdialog" aria-modal="true" aria-label="Atualizando sistema">
+    <div class="update-overlay-card">
+      <div class="update-overlay-spinner" aria-hidden="true"></div>
+      <h2 id="updateOverlayTitle">Atualizando CentralZap 24h...</h2>
+      <p id="updateOverlayText">Aplicando a nova versão com segurança. Seus dados, conversas e sessões do WhatsApp estão 100% preservados.</p>
+      <div class="update-overlay-hint">Esta tela recarregará automaticamente assim que o sistema voltar.</div>
+    </div>
+  </div>
+
   <div id="callWidget" class="call-widget hidden" role="dialog" aria-label="Chamada de voz WhatsApp"></div>
   <div id="msgNotifyStack" class="notify-stack"></div>
   <div id="globalToast" class="global-toast hidden"></div>

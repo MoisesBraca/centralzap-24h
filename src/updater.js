@@ -560,10 +560,12 @@ class AutoUpdater {
     const installDir = path.resolve(process.env.WPP_INSTALL_DIR || path.join(__dirname, '..', '..')).replace(/[\\/]+$/, '');
     const launcherPid = Number(process.env.WPP_LAUNCHER_PID || 0);
     const nodePid = process.pid;
+    const targetVersion = String(this.state.latestVersion || '').trim();
+    const healthPort = Number(process.env.PORT || 3456);
 
     this.patchState({ status: 'installing', error: '' });
 
-    // Self-cleaning PowerShell updater script that waits for graceful exit, runs NSIS /S preserving data\, and ensures relaunch
+    // Self-cleaning PowerShell updater script with native WinForms dark progress window
     const scriptPath = path.join(this.updatesDir, 'apply-update.ps1');
     const vbsPath = path.join(this.updatesDir, 'apply-update.vbs');
     const escPs = (s) => String(s).replace(/'/g, "''");
@@ -571,6 +573,8 @@ class AutoUpdater {
     const psScript = `$ErrorActionPreference = 'SilentlyContinue'
 $setupExe = '${escPs(setupExe)}'
 $installDir = '${escPs(installDir)}'
+$targetVersion = '${escPs(targetVersion)}'
+$healthPort = ${healthPort}
 $launcherPid = ${launcherPid}
 $nodePid = ${nodePid}
 $vbsPath = '${escPs(vbsPath)}'
@@ -583,37 +587,144 @@ function Write-UpdLog($msg) {
   } catch {}
 }
 
-Write-UpdLog "Iniciando atualizacao: $setupExe -> $installDir (launcher=$launcherPid node=$nodePid)"
+$form = $null
+$lblStatus = $null
+try {
+  Add-Type -AssemblyName System.Windows.Forms
+  Add-Type -AssemblyName System.Drawing
+  [System.Windows.Forms.Application]::EnableVisualStyles()
+  $form = New-Object System.Windows.Forms.Form
+  $form.Text = 'CentralZap 24h - Atualizacao'
+  $form.Size = New-Object System.Drawing.Size(440, 175)
+  $form.StartPosition = 'CenterScreen'
+  $form.FormBorderStyle = 'FixedDialog'
+  $form.MaximizeBox = $false
+  $form.MinimizeBox = $false
+  $form.TopMost = $true
+  $form.ControlBox = $false
+  $form.BackColor = [System.Drawing.Color]::FromArgb(17, 27, 33)
+  $form.ForeColor = [System.Drawing.Color]::FromArgb(233, 237, 239)
+
+  $lblTitle = New-Object System.Windows.Forms.Label
+  $verLabel = if ($targetVersion) { " v$targetVersion" } else { '' }
+  $lblTitle.Text = "Atualizando CentralZap 24h$verLabel..."
+  $lblTitle.Font = New-Object System.Drawing.Font('Segoe UI', 11.5, [System.Drawing.FontStyle]::Bold)
+  $lblTitle.Location = New-Object System.Drawing.Point(22, 18)
+  $lblTitle.Size = New-Object System.Drawing.Size(390, 26)
+  $lblTitle.ForeColor = [System.Drawing.Color]::FromArgb(0, 168, 132)
+  $form.Controls.Add($lblTitle)
+
+  $lblStatus = New-Object System.Windows.Forms.Label
+  $lblStatus.Text = '1/3 Encerrando instancia atual com seguranca...'
+  $lblStatus.Font = New-Object System.Drawing.Font('Segoe UI', 9.25)
+  $lblStatus.Location = New-Object System.Drawing.Point(22, 52)
+  $lblStatus.Size = New-Object System.Drawing.Size(390, 32)
+  $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(209, 215, 219)
+  $form.Controls.Add($lblStatus)
+
+  $bar = New-Object System.Windows.Forms.ProgressBar
+  $bar.Style = 'Marquee'
+  $bar.MarqueeAnimationSpeed = 25
+  $bar.Location = New-Object System.Drawing.Point(22, 92)
+  $bar.Size = New-Object System.Drawing.Size(380, 16)
+  $form.Controls.Add($bar)
+
+  $lblNote = New-Object System.Windows.Forms.Label
+  $lblNote.Text = 'Seus dados, conversas e sessoes WhatsApp estao 100% preservados.'
+  $lblNote.Font = New-Object System.Drawing.Font('Segoe UI', 8.0)
+  $lblNote.Location = New-Object System.Drawing.Point(22, 114)
+  $lblNote.Size = New-Object System.Drawing.Size(390, 18)
+  $lblNote.ForeColor = [System.Drawing.Color]::FromArgb(134, 150, 160)
+  $form.Controls.Add($lblNote)
+
+  $form.Show()
+  [System.Windows.Forms.Application]::DoEvents()
+} catch {
+  $form = $null
+}
+
+function Set-UpdStatus($text) {
+  if ($lblStatus -ne $null) {
+    try {
+      $lblStatus.Text = $text
+      [System.Windows.Forms.Application]::DoEvents()
+    } catch {}
+  }
+}
+
+function Sleep-Responsive($ms) {
+  $elapsed = 0
+  while ($elapsed -lt $ms) {
+    Start-Sleep -Milliseconds 120
+    $elapsed += 120
+    if ($form -ne $null) {
+      try { [System.Windows.Forms.Application]::DoEvents() } catch {}
+    }
+  }
+}
+
+Write-UpdLog "Iniciando atualizacao: $setupExe -> $installDir (launcher=$launcherPid node=$nodePid target=$targetVersion)"
 
 # 1. Wait up to 12s for CentralZap24h.exe and node.exe to shut down cleanly
 for ($i = 0; $i -lt 24; $i++) {
   $lAlive = ($launcherPid -gt 0) -and (Get-Process -Id $launcherPid -ErrorAction SilentlyContinue)
   $nAlive = Get-Process -Id $nodePid -ErrorAction SilentlyContinue
   if (-not $lAlive -and -not $nAlive) { break }
-  Start-Sleep -Milliseconds 500
+  Sleep-Responsive 500
 }
 if ($launcherPid -gt 0) { Stop-Process -Id $launcherPid -Force -ErrorAction SilentlyContinue }
 Stop-Process -Id $nodePid -Force -ErrorAction SilentlyContinue
 $tokensPrefix = (Join-Path $installDir 'data\\tokens') + '\\'
 Get-CimInstance Win32_Process -Filter "Name='chrome.exe' OR Name='msedge.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($tokensPrefix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-Start-Sleep -Milliseconds 800
+Sleep-Responsive 800
 Write-UpdLog "Processos encerrados. Executando instalador silencioso..."
 
 # 2. Run NSIS installer silently into exact existing install folder (data\\ is 100% preserved!)
-# Note: NSIS requires /D=path to be the LAST argument, unquoted, with no trailing backslash.
+$verTxt = if ($targetVersion) { "v$targetVersion " } else { '' }
+Set-UpdStatus ("2/3 Instalando atualizacao " + $verTxt + "(seus dados estao 100% preservados)...")
 $cmdLine = "/S /D=$installDir"
-$proc = Start-Process -FilePath $setupExe -ArgumentList $cmdLine -PassThru -Wait
-Write-UpdLog ("Instalador finalizado com codigo: " + $(if ($proc) { $proc.ExitCode } else { 'null' }))
+$proc = Start-Process -FilePath $setupExe -ArgumentList $cmdLine -PassThru
+if ($proc -ne $null) {
+  while (-not $proc.HasExited) {
+    Sleep-Responsive 150
+  }
+}
+$exitCode = if ($proc -ne $null) { $proc.ExitCode } else { -1 }
+Write-UpdLog ("Instalador finalizado com codigo: " + $exitCode)
 
-# 3. Ensure CentralZap24h.exe is running after update
-Start-Sleep -Seconds 2
-$exePath = Join-Path $installDir 'CentralZap24h.exe'
-$running = Get-Process -Name 'CentralZap24h' -ErrorAction SilentlyContinue
-if (-not $running -and (Test-Path $exePath)) {
-  Write-UpdLog "Reabrindo $exePath"
-  Start-Process 'explorer.exe' -ArgumentList ('"' + $exePath + '"')
+if ($exitCode -ne 0) {
+  try {
+    if ($form -ne $null) { $form.Close(); $form.Dispose() }
+    Add-Type -AssemblyName System.Windows.Forms
+    [System.Windows.Forms.MessageBox]::Show("O instalador retornou erro (codigo $exitCode). Verifique data\\updates\\update.log.", 'CentralZap 24h - Falha na Atualizacao', 'OK', 'Warning') | Out-Null
+  } catch {}
 } else {
-  Write-UpdLog "CentralZap24h ja esta em execucao."
+  # 3. Ensure CentralZap24h.exe is running after update and wait for /api/health
+  Set-UpdStatus '3/3 Iniciando CentralZap 24h atualizado...'
+  Sleep-Responsive 3000
+  $exePath = Join-Path $installDir 'CentralZap24h.exe'
+  $running = Get-Process -Name 'CentralZap24h' -ErrorAction SilentlyContinue
+  if (-not $running -and (Test-Path $exePath)) {
+    Write-UpdLog "Reabrindo $exePath"
+    try { Start-Process -FilePath $exePath } catch { Start-Process 'explorer.exe' -ArgumentList ('"' + $exePath + '"') }
+  } else {
+    Write-UpdLog "CentralZap24h ja esta em execucao."
+  }
+
+  for ($w = 0; $w -lt 40; $w++) {
+    try {
+      $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$healthPort/api/health" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+      if ($resp.StatusCode -eq 200) {
+        Write-UpdLog "Servidor respondeu /api/health OK apos atualizacao."
+        break
+      }
+    } catch {}
+    Sleep-Responsive 500
+  }
+
+  try {
+    if ($form -ne $null) { $form.Close(); $form.Dispose() }
+  } catch {}
 }
 
 # 4. Clean up downloaded installers and helper scripts
