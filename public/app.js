@@ -31,6 +31,7 @@
     editingSession: null,
     quickReplies: [],
     autoRules: [],
+    editingRuleId: null,
     chatBalloons: [],
     activeBalloonId: null,
     balloonOverlayTab: 'open',
@@ -1797,6 +1798,9 @@
         const bodyTxt = displayBody(t.last_message_text);
         const radarCls = getTicketRadarClass(t);
         const radarRowHtml = buildTicketRadarRowHtml(t);
+        const botRowHtml = isWaitingAfterBot(t)
+          ? '<div class="ticket-bot-row"><span class="bot-replied-pill" title="O robô respondeu automaticamente — aguardando atendimento humano">🤖 Robô respondeu</span></div>'
+          : '';
         return `
           <div class="ticket-item ${radarCls} ${t.id === state.activeTicketId ? 'active' : ''}" data-ticket="${t.id}">
             <div class="avatar">${avatarInnerHtml(t)}</div>
@@ -1812,6 +1816,7 @@
                   ${hasUnread ? `<span class="unread-badge">${t.unread_count}</span>` : ''}
                 </span>
               </div>
+              ${botRowHtml}
               ${radarRowHtml}
             </div>
           </div>
@@ -1845,6 +1850,8 @@
     $('chatAvatar').innerHTML = avatarInnerHtml(ticket);
     $('chatContactName').textContent = name;
     $('chatAccountTag').innerHTML = `<i style="background:${accColor}"></i>${esc(accLabel)}`;
+    const botTag = $('chatBotTag');
+    if (botTag) botTag.classList.toggle('hidden', !isWaitingAfterBot(ticket));
     $('chatContactSub').textContent = phone === name ? 'WhatsApp' : phone;
     const callBtn = $('btnCallContact');
     if (callBtn) {
@@ -1917,6 +1924,18 @@
     return 'Mensagem';
   }
 
+  const BOT_SENDER_NAME = 'Robô Automático';
+
+  function isBotMessage(m) {
+    return Boolean(m?.from_me && m?.sent_by_user_name === BOT_SENDER_NAME);
+  }
+
+  function isWaitingAfterBot(t) {
+    const autoAt = Number(t?.last_auto_reply_at || 0);
+    const humanAt = Number(t?.last_human_reply_at || 0);
+    return autoAt > 0 && autoAt > humanAt;
+  }
+
   function buildSingleMessageHtml(m, selectedSet = null) {
     const isDeleted = Boolean(m.deleted);
     const canAudit = can('can_view_audit');
@@ -1927,8 +1946,10 @@
     const quotedHtml = (!isDeleted || showAudit) && m.quoted_body ? `<div class="msg-quoted">${esc(m.quoted_body)}</div>` : '';
     const hideGenericBody = (!isDeleted || showAudit) && m.media_url && ['[Imagem]', '[Áudio]', '[Vídeo]', '[Figurinha]'].includes(m.body);
     const hasReaction = !isDeleted && Boolean(m.reaction);
-    const opTag =
-      canAudit && m.from_me && m.sent_by_user_name
+    const isBotMsg = isBotMessage(m);
+    const opTag = isBotMsg
+      ? `<span class="msg-bot-tag" title="Resposta automática enviada pelo robô">🤖 Respondido pelo Robô</span>`
+      : canAudit && m.from_me && m.sent_by_user_name
         ? `<span class="msg-op-tag" title="Enviada por ${esc(m.sent_by_user_name)}">👤 ${esc(m.sent_by_user_name)}</span>`
         : '';
     const openPin =
@@ -1972,7 +1993,7 @@
       return `
         <div class="msg-row ${m.from_me ? 'out' : 'in'}" data-msg-row="${esc(m.wa_id)}">
           <span class="msg-check"></span>
-          <div class="msg-bubble ${m.from_me ? 'out' : 'in'} is-deleted-audit" data-msg-wa="${esc(m.wa_id)}">
+          <div class="msg-bubble ${m.from_me ? 'out' : 'in'} is-deleted-audit ${isBotMsg ? 'is-bot-msg' : ''}" data-msg-wa="${esc(m.wa_id)}">
             <div class="msg-audit-banner">
               <span>🛡️</span>
               <span><strong>Apagada${scopeTxt ? ` (${esc(scopeTxt)})` : ''}</strong> por <strong>${esc(actorTxt)}</strong>${esc(delWhen)}</span>
@@ -1998,7 +2019,7 @@
     return `
       <div class="msg-row ${m.from_me ? 'out' : 'in'} ${isSelected ? 'is-selected' : ''}" data-msg-row="${esc(m.wa_id)}">
         <span class="msg-check" title="Selecionar mensagem">${isSelected ? '✓' : ''}</span>
-        <div class="msg-bubble ${m.from_me ? 'out' : 'in'} ${isDeleted ? 'is-deleted' : ''} ${hasReaction ? 'has-reaction' : ''}" data-msg-wa="${esc(m.wa_id)}">
+        <div class="msg-bubble ${m.from_me ? 'out' : 'in'} ${isDeleted ? 'is-deleted' : ''} ${hasReaction ? 'has-reaction' : ''} ${isBotMsg ? 'is-bot-msg' : ''}" data-msg-wa="${esc(m.wa_id)}">
           ${!isDeleted && !isTmp ? `<button type="button" class="msg-menu-trigger" data-msg-menu="${esc(m.wa_id)}" title="Opções da mensagem (Responder, Encaminhar, Reagir...)">${ICON_CHEVRON}</button>` : ''}
           ${!m.from_me && m.sender_name ? `<div class="msg-sender">${esc(m.sender_name)}</div>` : ''}
           ${quotedHtml}
@@ -2173,7 +2194,19 @@
             if (reactSlot) reactSlot.dataset.reactionFor = msg.wa_id;
             const mediaSlot = oldEl.querySelector('[data-media-for]');
             if (mediaSlot) mediaSlot.dataset.mediaFor = msg.wa_id;
-            if (can('can_view_audit') && msg.from_me && msg.sent_by_user_name && !oldEl.querySelector('.msg-op-tag')) {
+            if (isBotMessage(msg)) {
+              oldEl.classList.add('is-bot-msg');
+              if (!oldEl.querySelector('.msg-bot-tag')) {
+                const foot = oldEl.querySelector('.msg-foot');
+                if (foot) {
+                  const tag = document.createElement('span');
+                  tag.className = 'msg-bot-tag';
+                  tag.title = 'Resposta automática enviada pelo robô';
+                  tag.textContent = '🤖 Respondido pelo Robô';
+                  foot.prepend(tag);
+                }
+              }
+            } else if (can('can_view_audit') && msg.from_me && msg.sent_by_user_name && !oldEl.querySelector('.msg-op-tag')) {
               const foot = oldEl.querySelector('.msg-foot');
               if (foot) {
                 const tag = document.createElement('span');
@@ -3383,6 +3416,9 @@
         const bodyTxt = displayBody(t.last_message_text);
         const radarCls = getTicketRadarClass(t);
         const radarRowHtml = buildTicketRadarRowHtml(t);
+        const botRowHtml = isWaitingAfterBot(t)
+          ? '<div class="ticket-bot-row"><span class="bot-replied-pill" title="O robô respondeu automaticamente — aguardando atendimento humano">🤖 Robô respondeu</span></div>'
+          : '';
         return `
           <div class="ticket-item ${radarCls} ${t.id === pane.ticketId ? 'active' : ''}" data-split-pick="${idx}:${t.id}">
             <div class="avatar">${avatarInnerHtml(t)}</div>
@@ -3395,6 +3431,7 @@
                 <div class="ticket-preview ${!pHtml && !bodyTxt ? 'is-empty' : ''}" data-preview-for="${t.id}">${pHtml || esc(bodyTxt || 'Clique para abrir')}</div>
                 ${hasUnread ? `<span class="unread-badge">${t.unread_count}</span>` : ''}
               </div>
+              ${botRowHtml}
               ${radarRowHtml}
             </div>
           </div>
@@ -3481,11 +3518,13 @@
     const av = document.getElementById(`splitAvatar${idx}`);
     const nm = document.getElementById(`splitName${idx}`);
     const sb = document.getElementById(`splitSub${idx}`);
+    const bt = document.getElementById(`splitBotTag${idx}`);
     const name = displayContactName(ticket);
     const phone = formatPhoneDisplay(ticket);
     if (av) av.innerHTML = avatarInnerHtml(ticket);
     if (nm) nm.textContent = name;
     if (sb) sb.textContent = phone === name ? 'WhatsApp' : phone;
+    if (bt) bt.classList.toggle('hidden', !isWaitingAfterBot(ticket));
   }
 
   function renderSplitPane(idx) {
@@ -3541,7 +3580,10 @@
                 <div class="chat-head-info">
                   <div id="splitAvatar${idx}" class="avatar">${avatarInnerHtml(activeTicket)}</div>
                   <div style="min-width:0">
-                    <div id="splitName${idx}" class="chat-name">${esc(displayContactName(activeTicket))}</div>
+                    <div class="chat-head-title-row">
+                      <div id="splitName${idx}" class="chat-name">${esc(displayContactName(activeTicket))}</div>
+                      <span id="splitBotTag${idx}" class="bot-replied-pill ${isWaitingAfterBot(activeTicket) ? '' : 'hidden'}" title="O robô respondeu automaticamente — aguardando atendimento humano">🤖 Robô respondeu</span>
+                    </div>
                     <div id="splitSub${idx}" class="mono ${sh.text ? 'hidden' : ''}">${esc(formatPhoneDisplay(activeTicket) === displayContactName(activeTicket) ? 'WhatsApp' : formatPhoneDisplay(activeTicket))}</div>
                     <div id="splitPresence${idx}" class="presence-line ${sh.text ? '' : 'hidden'} ${sh.kind === 'online' ? 'is-online' : ''}">${sh.kind === 'typing' ? `<span>${esc(sh.text)}</span><span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>` : esc(sh.text)}</div>
                   </div>
@@ -4205,20 +4247,65 @@
     $('ruleHoursWrap').classList.toggle('hidden', t !== 'off_hours');
   });
 
+  function resetAutoRuleForm() {
+    state.editingRuleId = null;
+    $('ruleName').value = '';
+    $('ruleType').value = 'keyword';
+    $('ruleSession').value = '*';
+    $('ruleKeywords').value = '';
+    $('ruleStartHour').value = '22:00';
+    $('ruleEndHour').value = '06:00';
+    $('ruleReplyText').value = '';
+    $('ruleKeywordsWrap').classList.remove('hidden');
+    $('ruleHoursWrap').classList.add('hidden');
+    $('ruleEditBanner').classList.add('hidden');
+    $('ruleEditBanner').textContent = '';
+    $('btnCreateRule').textContent = 'Criar Regra';
+    $('btnCancelEditRule').classList.add('hidden');
+  }
+
+  function startEditAutoRule(ruleId) {
+    const r = state.autoRules.find((x) => Number(x.id) === Number(ruleId));
+    if (!r) return;
+    state.editingRuleId = r.id;
+    $('ruleName').value = r.name || '';
+    $('ruleType').value = r.rule_type || 'keyword';
+    const targetSession = r.session_name || '*';
+    const hasOpt = Array.from($('ruleSession').options).some((o) => o.value === targetSession);
+    $('ruleSession').value = hasOpt ? targetSession : '*';
+    $('ruleKeywords').value = r.trigger_keywords || '';
+    $('ruleStartHour').value = r.start_hour || '22:00';
+    $('ruleEndHour').value = r.end_hour || '06:00';
+    $('ruleReplyText').value = r.reply_text || '';
+    $('ruleKeywordsWrap').classList.toggle('hidden', $('ruleType').value !== 'keyword');
+    $('ruleHoursWrap').classList.toggle('hidden', $('ruleType').value !== 'off_hours');
+    $('ruleEditBanner').textContent = `Editando regra: "${r.name}"`;
+    $('ruleEditBanner').classList.remove('hidden');
+    $('btnCreateRule').textContent = 'Salvar Alterações';
+    $('btnCancelEditRule').classList.remove('hidden');
+    renderAutoRules();
+    const card = $('autoRulesCard');
+    if (card && typeof card.scrollIntoView === 'function') {
+      card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    $('ruleName').focus();
+  }
+
   function renderAutoRules() {
     const typeLabels = { welcome: 'Boas-vindas', keyword: 'Palavra-chave', off_hours: 'Fora de horário' };
     $('autoRulesList').innerHTML = state.autoRules.length
       ? state.autoRules
           .map(
             (r) => `
-        <div class="rule-card ${r.active ? '' : 'off'}">
-          <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap">
-            <div class="row-gap" style="flex-wrap:wrap">
+        <div class="rule-card ${r.active ? '' : 'off'} ${Number(state.editingRuleId) === Number(r.id) ? 'is-editing' : ''}">
+          <div class="rule-card-head">
+            <div class="rule-card-meta">
               <strong>${esc(r.name)}</strong>
               <span class="pill">${typeLabels[r.rule_type] || r.rule_type}</span>
               <span class="pill">${r.session_name === '*' ? 'Todas as contas' : esc(getSessionInfo(r.session_name).label)}</span>
             </div>
-            <div class="row-gap">
+            <div class="rule-card-actions">
+              <button class="btn secondary sm" data-edit-rule="${r.id}">Editar</button>
               <button class="btn secondary sm" data-toggle-rule="${r.id}" data-active="${!r.active}">${r.active ? 'Ativa' : 'Pausada'}</button>
               <button class="btn danger sm" data-del-rule="${r.id}">Excluir</button>
             </div>
@@ -4232,6 +4319,10 @@
           .join('')
       : '<div class="mono">Nenhuma regra automática configurada.</div>';
 
+    $('autoRulesList').querySelectorAll('[data-edit-rule]').forEach((b) =>
+      b.addEventListener('click', () => startEditAutoRule(Number(b.dataset.editRule)))
+    );
+
     $('autoRulesList').querySelectorAll('[data-toggle-rule]').forEach((b) =>
       b.addEventListener('click', async () => {
         const res = await api(`/api/auto-rules/${b.dataset.toggleRule}`, 'PATCH', { active: b.dataset.active === 'true' });
@@ -4243,32 +4334,49 @@
 
     $('autoRulesList').querySelectorAll('[data-del-rule]').forEach((b) =>
       b.addEventListener('click', async () => {
-        await api(`/api/auto-rules/${b.dataset.delRule}`, 'DELETE');
-        state.autoRules = state.autoRules.filter((x) => x.id !== Number(b.dataset.delRule));
+        const id = Number(b.dataset.delRule);
+        await api(`/api/auto-rules/${id}`, 'DELETE');
+        state.autoRules = state.autoRules.filter((x) => x.id !== id);
+        if (Number(state.editingRuleId) === id) resetAutoRuleForm();
         renderAutoRules();
       })
     );
   }
 
+  $('btnCancelEditRule').addEventListener('click', () => {
+    resetAutoRuleForm();
+    renderAutoRules();
+  });
+
   $('btnCreateRule').addEventListener('click', async () => {
+    const payload = {
+      name: $('ruleName').value.trim(),
+      rule_type: $('ruleType').value,
+      session_name: $('ruleSession').value,
+      trigger_keywords: $('ruleKeywords').value.trim(),
+      start_hour: $('ruleStartHour').value.trim(),
+      end_hour: $('ruleEndHour').value.trim(),
+      reply_text: $('ruleReplyText').value.trim(),
+    };
     try {
-      const res = await api('/api/auto-rules', 'POST', {
-        name: $('ruleName').value.trim(),
-        rule_type: $('ruleType').value,
-        session_name: $('ruleSession').value,
-        trigger_keywords: $('ruleKeywords').value.trim(),
-        start_hour: $('ruleStartHour').value.trim(),
-        end_hour: $('ruleEndHour').value.trim(),
-        set_tag_id: null,
-        set_priority: null,
-        reply_text: $('ruleReplyText').value.trim(),
-      });
-      state.autoRules.push(res.autoRule);
-      $('ruleName').value = '';
-      $('ruleKeywords').value = '';
-      $('ruleReplyText').value = '';
-      renderAutoRules();
-      toast('Regra automática criada!');
+      if (state.editingRuleId) {
+        const res = await api(`/api/auto-rules/${state.editingRuleId}`, 'PATCH', payload);
+        const idx = state.autoRules.findIndex((x) => Number(x.id) === Number(res.autoRule.id));
+        if (idx >= 0) state.autoRules[idx] = res.autoRule;
+        resetAutoRuleForm();
+        renderAutoRules();
+        toast('Regra automática atualizada!');
+      } else {
+        const res = await api('/api/auto-rules', 'POST', {
+          ...payload,
+          set_tag_id: null,
+          set_priority: null,
+        });
+        state.autoRules.push(res.autoRule);
+        resetAutoRuleForm();
+        renderAutoRules();
+        toast('Regra automática criada!');
+      }
     } catch (err) {
       toast(err.message, true);
     }

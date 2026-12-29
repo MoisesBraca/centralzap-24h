@@ -27,6 +27,8 @@ try {
   }
 } catch {}
 
+const BOT_SENDER = { id: null, name: 'Robô Automático' };
+
 const MIME_TO_EXT = {
   'image/jpeg': 'jpg',
   'image/jpg': 'jpg',
@@ -770,7 +772,11 @@ class WppManager {
   markHumanReplyNow(sessionName, chatId) {
     try {
       const tk = db.findTicketForPresence(sessionName, chatId);
-      if (tk?.id) db.updateTicket(tk.id, { last_human_reply_at: Date.now() });
+      if (tk?.id) {
+        const hadAuto = Number(tk.last_auto_reply_at || 0) > Number(tk.last_human_reply_at || 0);
+        const updated = db.updateTicket(tk.id, { last_human_reply_at: Date.now() });
+        if (hadAuto && updated) this.emit('ticket-update', updated);
+      }
     } catch {}
   }
 
@@ -782,8 +788,12 @@ class WppManager {
       quotedWaId ? client.reply(chatId, message, quotedWaId) : client.sendText(chatId, message)
     );
     const waId = typeof res?.id === 'string' ? res.id : res?.id?._serialized || null;
-    if (waId && actor && kind !== 'auto') {
-      db.setMessageSender(waId, actor);
+    if (waId) {
+      if (kind === 'auto') {
+        db.setMessageSender(waId, BOT_SENDER);
+      } else if (actor) {
+        db.setMessageSender(waId, actor);
+      }
     }
     return { waId, raw: res };
   }
@@ -1467,10 +1477,18 @@ class WppManager {
     });
 
     // A message sent by a person (from the phone itself or from this panel) pauses the robot for that chat.
+    // A message sent by the automatic rules is attributed to BOT_SENDER and does NOT pause the robot.
     let panelSender = null;
-    if (fromMe && isRealtime && !this.consumeAutoMark(sessionName, chatId, body)) {
-      db.updateTicket(ticket.id, { last_human_reply_at: ts });
-      panelSender = this.consumePanelSender(sessionName, chatId);
+    if (fromMe && isRealtime) {
+      const isAutoEcho = this.consumeAutoMark(sessionName, chatId, body);
+      if (isAutoEcho) {
+        panelSender = BOT_SENDER;
+      } else {
+        const hadAuto = Number(ticket.last_auto_reply_at || 0) > Number(ticket.last_human_reply_at || 0);
+        const updatedTk = db.updateTicket(ticket.id, { last_human_reply_at: ts });
+        if (hadAuto && updatedTk) this.emit('ticket-update', updatedTk);
+        panelSender = this.consumePanelSender(sessionName, chatId);
+      }
     }
 
     // Never block text delivery on slow CDN decryptFile: emit immediately and hydrate media in background
@@ -1520,7 +1538,7 @@ class WppManager {
       timestamp: ts,
     });
 
-    if (panelSender && !saved.sent_by_user_id) {
+    if (panelSender && !saved.sent_by_user_name) {
       saved = db.setMessageSender(waId, panelSender) || saved;
     }
 

@@ -1789,10 +1789,11 @@ function sanitizeMessageForRole(msg, roleOrCanAudit) {
       deleted_scope: '',
     };
   }
+  const isBotMsg = formatted.from_me && formatted.sent_by_user_name === 'Robô Automático';
   return {
     ...formatted,
     sent_by_user_id: null,
-    sent_by_user_name: '',
+    sent_by_user_name: isBotMsg ? 'Robô Automático' : '',
   };
 }
 

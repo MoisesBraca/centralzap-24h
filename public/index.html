@@ -351,6 +351,7 @@
                     <div class="chat-head-title-row">
                       <div id="chatContactName" class="chat-name"></div>
                       <span id="chatAccountTag" class="account-pill"></span>
+                      <span id="chatBotTag" class="bot-replied-pill hidden" title="O robô respondeu automaticamente — aguardando atendimento humano">🤖 Robô respondeu</span>
                     </div>
                     <div id="chatContactSub" class="mono"></div>
                     <div id="chatPresence" class="presence-line hidden"></div>
@@ -525,6 +526,7 @@
               <span class="subtle-badge">Opcional por conta</span>
             </div>
             <p class="muted">Só envia nas contas onde <strong>Auto-Msg</strong> estiver ligado na aba Contas. Antes de enviar, o sistema mostra "digitando…" automaticamente.</p>
+            <div id="ruleEditBanner" class="rule-edit-banner hidden"></div>
             <label>Nome da Regra</label>
             <input id="ruleName" type="text" placeholder="Ex.: Mensagem de Boas-vindas" />
             <div class="row-gap">
@@ -563,7 +565,10 @@
             <label>Texto da Mensagem</label>
             <div class="mono" style="margin-bottom:6px">Variáveis: {nome} • {saudacao} • {hora}</div>
             <textarea id="ruleReplyText" placeholder="Digite a resposta automática..."></textarea>
-            <button id="btnCreateRule" class="btn primary">Criar Regra</button>
+            <div class="row-gap" style="flex-wrap:wrap">
+              <button id="btnCreateRule" class="btn primary">Criar Regra</button>
+              <button id="btnCancelEditRule" type="button" class="btn secondary hidden">Cancelar edição</button>
+            </div>
 
             <h3 class="mt-16">Regras Configuradas</h3>
             <div id="autoRulesList" class="stack"></div>
