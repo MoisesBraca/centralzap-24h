@@ -1306,12 +1306,10 @@ const server = http.createServer(async (req, res) => {
             lastMessageAt: Date.now(),
             isOutbound: true,
           });
-          const patchInit = {};
+          const patchInit = { last_human_reply_at: Date.now() };
           if (body.unit_info) patchInit.unit_info = String(body.unit_info).slice(0, 120);
           if (cfg?.condo_id && !ticket.condo_id) patchInit.condo_id = cfg.condo_id;
-          if (Object.keys(patchInit).length) {
-            db.updateTicket(ticket.id, patchInit);
-          }
+          db.updateTicket(ticket.id, patchInit);
           if (body.message) {
             await wpp.sendText(sessionName, chatId, String(body.message).slice(0, 4000), null, 'operator', currentUser);
           }

@@ -16,7 +16,7 @@ const ZIP_CONTAINER_EXTS = new Set(['.zip', '.docx', '.xlsx', '.pptx', '.odt', '
 
 const VALID_TICKET_STATUS = new Set(['waiting', 'open', 'resolved']);
 const VALID_PRIORITIES = new Set(['low', 'normal', 'high', 'emergency']);
-const VALID_RULE_TYPES = new Set(['keyword', 'after_hours', 'greeting', 'away']);
+const VALID_RULE_TYPES = new Set(['keyword', 'welcome', 'off_hours', 'after_hours', 'greeting', 'away']);
 
 function sanitizeFilename(raw, fallback = 'arquivo') {
   const base = path.basename(String(raw || '').trim() || fallback);

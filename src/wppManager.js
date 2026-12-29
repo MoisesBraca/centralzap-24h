@@ -767,9 +767,17 @@ class WppManager {
     return first.user;
   }
 
+  markHumanReplyNow(sessionName, chatId) {
+    try {
+      const tk = db.findTicketForPresence(sessionName, chatId);
+      if (tk?.id) db.updateTicket(tk.id, { last_human_reply_at: Date.now() });
+    } catch {}
+  }
+
   async sendText(sessionName, to, message, quotedWaId = null, kind = 'operator', actor = null) {
     const chatId = normalizeRecipient(to);
     if (actor && kind !== 'auto') this.rememberPanelSender(sessionName, chatId, actor);
+    if (kind !== 'auto') this.markHumanReplyNow(sessionName, chatId);
     const res = await this.humanSend(sessionName, chatId, { kind, text: message }, (client) =>
       quotedWaId ? client.reply(chatId, message, quotedWaId) : client.sendText(chatId, message)
     );
@@ -881,6 +889,7 @@ class WppManager {
   async sendFile(sessionName, to, base64, filename, caption = '', actor = null) {
     const chatId = normalizeRecipient(to);
     if (actor) this.rememberPanelSender(sessionName, chatId, actor);
+    this.markHumanReplyNow(sessionName, chatId);
     const outMedia = this.rememberOutboundMedia(sessionName, chatId, { base64, filename });
     const res = await this.humanSend(sessionName, chatId, { kind: 'operator', text: caption }, (client) =>
       client.sendFileFromBase64(chatId, base64, filename, caption)
@@ -911,6 +920,7 @@ class WppManager {
       throw new Error(`Não foi possível preparar o áudio gravado: ${err?.message || 'formato inválido'}. Tente gravar novamente.`);
     }
     if (actor) this.rememberPanelSender(sessionName, chatId, actor);
+    this.markHumanReplyNow(sessionName, chatId);
     const outMedia = this.rememberOutboundMedia(sessionName, chatId, {
       base64: prepared.base64,
       mime: prepared.mime || 'audio/ogg',
@@ -1296,14 +1306,28 @@ class WppManager {
 
   // true when this outgoing message is one the robot just sent (so it is NOT a human reply)
   consumeAutoMark(sessionName, chatId, body) {
+    const target = normalizeText(body);
+    const now = Date.now();
     const key = `${sessionName}:${chatId}`;
     const list = this.autoMarks.get(key);
-    if (!list?.length) return false;
-    const target = normalizeText(body);
-    const idx = list.findIndex((m) => m.text === target && Date.now() - m.at < 10 * 60 * 1000);
-    if (idx < 0) return false;
-    list.splice(idx, 1);
-    return true;
+    if (list?.length) {
+      const idx = list.findIndex((m) => m.text === target && now - m.at < 10 * 60 * 1000);
+      if (idx >= 0) {
+        list.splice(idx, 1);
+        return true;
+      }
+    }
+    // Fallback for @lid vs @c.us echo mismatch on the same session within 30s
+    const prefix = `${sessionName}:`;
+    for (const [k, rawList] of this.autoMarks.entries()) {
+      if (!k.startsWith(prefix) || k === key || !rawList?.length) continue;
+      const idx = rawList.findIndex((m) => m.text === target && now - m.at < 30 * 1000);
+      if (idx >= 0) {
+        rawList.splice(idx, 1);
+        return true;
+      }
+    }
+    return false;
   }
 
   async evaluateAutoRules(state, ticket, message) {
